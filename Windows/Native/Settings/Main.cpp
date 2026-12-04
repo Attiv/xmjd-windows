@@ -760,7 +760,7 @@ std::optional<std::filesystem::path> askSavePath(const std::wstring& title, cons
 
 constexpr int kColourControls[] = {IDC_COLOR_BG, IDC_COLOR_TEXT, IDC_COLOR_SELECTED_TEXT,
                                    IDC_COLOR_SECONDARY, IDC_COLOR_HIGHLIGHT_START,
-                                   IDC_COLOR_HIGHLIGHT_END, IDC_COLOR_BG_END};
+                                   IDC_COLOR_HIGHLIGHT_END, IDC_COLOR_BG_END, IDC_COLOR_ACCENT};
 
 bool isColourControl(int id) {
     return std::find(std::begin(kColourControls), std::end(kColourControls), id) !=
@@ -784,6 +784,8 @@ xmjd::StyleColor* colourSlot(xmjd::CandidateStyle& style, int id, bool dark) {
         return dark ? &style.background.dark : &style.background.light;
     case IDC_COLOR_TEXT:
         return dark ? &style.text.dark : &style.text.light;
+    case IDC_COLOR_ACCENT:
+        return dark ? &style.accent.dark : &style.accent.light;
     case IDC_COLOR_SELECTED_TEXT: {
         auto& decoration = ensureDecoration(style);
         return dark ? &decoration.selectedText.dark : &decoration.selectedText.light;
@@ -914,6 +916,11 @@ void refreshStyleEditors() {
     SetDlgItemInt(g_dialog, IDC_STYLE_ITEM_RADIUS, static_cast<UINT>(std::lround(style.itemRadius)), FALSE);
     CheckDlgButton(g_dialog, IDC_STYLE_LABELS, style.showLabels ? BST_CHECKED : BST_UNCHECKED);
     CheckDlgButton(g_dialog, IDC_STYLE_COMMENTS, style.showComments ? BST_CHECKED : BST_UNCHECKED);
+    const bool threeStops = style.id == "fiesta" && style.decoration.has_value();
+    SetDlgItemTextW(g_dialog, IDC_COLOR_HIGHLIGHT_START_LABEL, threeStops ? L"高亮中" : L"高亮起");
+    for (const int id : {IDC_COLOR_ACCENT_LABEL, IDC_COLOR_ACCENT}) {
+        ShowWindow(GetDlgItem(g_dialog, id), threeStops ? SW_SHOW : SW_HIDE);
+    }
     for (const int id : kColourControls) {
         if (HWND swatch = GetDlgItem(g_dialog, id)) InvalidateRect(swatch, nullptr, TRUE);
     }
@@ -1671,7 +1678,8 @@ INT_PTR CALLBACK settingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
                                  IDC_STYLE_PADDING, IDC_STYLE_ITEM_SPACING, IDC_STYLE_PAD_H, IDC_STYLE_PAD_V,
                                  IDC_STYLE_ITEM_RADIUS, IDC_COLOR_BG, IDC_COLOR_TEXT, IDC_COLOR_SELECTED_TEXT,
                                  IDC_COLOR_SECONDARY, IDC_COLOR_HIGHLIGHT_START, IDC_COLOR_HIGHLIGHT_END,
-                                 IDC_COLOR_BG_END, IDC_CORRECTION_SETTINGS}) {
+                                 IDC_COLOR_BG_END, IDC_COLOR_ACCENT, IDC_COLOR_ACCENT_LABEL,
+                                 IDC_COLOR_HIGHLIGHT_START_LABEL, IDC_CORRECTION_SETTINGS}) {
                 if (!GetDlgItem(dialog, id)) {
                     EndDialog(dialog, 0);
                     return TRUE;
@@ -1795,6 +1803,7 @@ INT_PTR CALLBACK settingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
         case IDC_COLOR_HIGHLIGHT_START:
         case IDC_COLOR_HIGHLIGHT_END:
         case IDC_COLOR_BG_END:
+        case IDC_COLOR_ACCENT:
             pickColour(LOWORD(wParam));
             return TRUE;
         case IDC_STYLE_LABELS:

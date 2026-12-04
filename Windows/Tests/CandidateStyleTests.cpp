@@ -1,5 +1,10 @@
-#include "../Native/Common/CandidateStyle.h"
+#include "../Native/Common/CandidatePainter.h"
 
+#include <windows.h>
+#include <objidl.h>
+#include <gdiplus.h>
+
+#include <algorithm>
 #include <cmath>
 #include <iostream>
 #include <string>
@@ -86,7 +91,90 @@ int fakeMeasure(std::wstring_view text, int pixelSize) {
     return width;
 }
 
+StyleColor rgb(unsigned value, double alpha = 1) {
+    return {((value >> 16) & 255) / 255.0, ((value >> 8) & 255) / 255.0,
+            (value & 255) / 255.0, alpha};
+}
+
+int checkFiestaPaint(const CandidateStyle& style) {
+    struct GraphicsSession {
+        ULONG_PTR token = 0;
+        ~GraphicsSession() { if (token) Gdiplus::GdiplusShutdown(token); }
+    } session;
+    const Gdiplus::GdiplusStartupInput input;
+    CHECK(Gdiplus::GdiplusStartup(&session.token, &input, nullptr) == Gdiplus::Ok);
+    const std::vector<CandidateItem> items = {{L"", L"X", L""}};
+    CandidateLayout layout;
+    layout.width = 112;
+    layout.height = 44;
+    layout.items = {{6, 6, 100, 32}};
+    for (bool dark : {false, true}) {
+        Gdiplus::Bitmap bitmap(layout.width, layout.height, PixelFormat32bppARGB);
+        {
+            Gdiplus::Graphics graphics(&bitmap);
+            CHECK(paintCandidateSurface(graphics, {0, 0}, L"Segoe UI", style, items, layout, 0, 96, dark, false));
+        }
+        Gdiplus::Color start, right;
+        CHECK(bitmap.GetPixel(14, 14, &start) == Gdiplus::Ok);
+        CHECK(bitmap.GetPixel(97, 27, &right) == Gdiplus::Ok);
+        CHECK(start.GetR() > start.GetB());
+        CHECK(right.GetB() > right.GetR()); // the visible edge is not the gold stop
+    }
+    return 0;
+}
+
+int checkFiesta() {
+    const auto& presets = builtinCandidateStyles();
+    const auto found = std::find_if(presets.begin(), presets.end(),
+        [](const CandidateStyle& preset) { return preset.id == "fiesta"; });
+    CHECK(found != presets.end());
+    const auto& fiesta = *found;
+    CHECK(fiesta.decoration);
+    const auto same = [](const StyleColor& a, const StyleColor& b) {
+        return std::abs(a.red - b.red) < 1e-9 && std::abs(a.green - b.green) < 1e-9 &&
+               std::abs(a.blue - b.blue) < 1e-9 && std::abs(a.alpha - b.alpha) < 1e-9;
+    };
+    CHECK(same(fiesta.accent.light, rgb(0xBD382F)));
+    CHECK(same(fiesta.accent.dark, rgb(0xFF8579)));
+    CHECK(same(fiesta.decoration->highlightMiddle.light, rgb(0x3153AD)));
+    CHECK(same(fiesta.decoration->highlightMiddle.dark, rgb(0x94B3FF)));
+    CHECK(same(fiesta.decoration->highlightEnd.light, rgb(0x816700)));
+    CHECK(same(fiesta.decoration->highlightEnd.dark, rgb(0xF0D45F)));
+    CHECK(same(fiesta.decoration->selectedText.dark, rgb(0x391314)));
+    CHECK(checkFiestaPaint(fiesta) == 0);
+
+    struct TestDirectory {
+        std::filesystem::path path = std::filesystem::current_path() /
+            (L"fiesta-style-test-" + std::to_wstring(GetCurrentProcessId()));
+        ~TestDirectory() {
+            std::error_code error;
+            std::filesystem::remove(activeCandidateStylePath(path), error);
+            std::filesystem::remove(candidateStyleDirectory(path), error);
+            std::filesystem::remove(path, error);
+        }
+    } test;
+    CandidateStyle legacy = fiesta;
+    legacy.background = {rgb(0xFFF7EC, 0.985), rgb(0x2A1A18, 0.985)};
+    legacy.text = {rgb(0x3A2622), rgb(0xFBEDE4)};
+    legacy.accent = {rgb(0xFF7A59), rgb(0xFF8E6E)};
+    legacy.decoration = CandidateDecoration{
+        {rgb(0xFFE9D6, 0.985), rgb(0x331F1C, 0.985)},
+        {rgb(0xFF7A59), rgb(0xE2552B)}, {rgb(0xFFB03A), rgb(0xF08A2E)},
+        {rgb(0xFFFFFF), rgb(0xFFFFFF)}, {rgb(0x8C6A5E), rgb(0xC9A99C)}};
+    std::string error;
+    CHECK(activateCandidateStyle(test.path, legacy, error));
+    CHECK(same(loadActiveCandidateStyle(test.path).accent.light, fiesta.accent.light));
+    CHECK(same(loadCandidateStyleCatalog(test.path).active.accent.dark, fiesta.accent.dark));
+
+    legacy.fontSize += 1;
+    CHECK(activateCandidateStyle(test.path, legacy, error));
+    CHECK(same(loadActiveCandidateStyle(test.path).accent.light, legacy.accent.light));
+    CHECK(loadCandidateStyleCatalog(test.path).active.fontSize == legacy.fontSize);
+    return 0;
+}
+
 int run() {
+    CHECK(checkFiesta() == 0);
     CandidateStyle style;
     std::string error;
     CHECK(parseCandidateStyle(kMacDocument, style, error));

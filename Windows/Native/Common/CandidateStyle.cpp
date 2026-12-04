@@ -714,7 +714,7 @@ const std::vector<CandidateStyle>& builtinCandidateStyles() {
             list.push_back(style);
         }
 
-        // 「节庆流光」：暖奶油底 + 珊瑚到琥珀的流光渐变。
+        // 「节庆流光」：与 Mac 版使用同一组浅色／深色色值。
         {
             CandidateStyle style = documentDefaults();
             style.id = "fiesta";
@@ -733,16 +733,15 @@ const std::vector<CandidateStyle>& builtinCandidateStyles() {
             style.itemRadius = 8;
             style.maxWidth = 620;
             style.showPreedit = false;
-            style.background = makePair(0xFFF7EC, 0x2A1A18, 0.985, 0.985);
-            style.text = makePair(0x3A2622, 0xFBEDE4);
-            style.accent = makePair(0xFF7A59, 0xFF8E6E);
+            style.background = makePair(0xFFF5EC, 0x2A191B, 0.985, 0.985);
+            style.text = makePair(0x402B2A, 0xFFF0E9);
+            style.accent = makePair(0xBD382F, 0xFF8579);
             style.decoration = CandidateDecoration{
-                makePair(0xFFE9D6, 0x331F1C, 0.985, 0.985),
-                // 深色下把渐变压深一档，白色选中文字压在琥珀端才够对比。
-                makePair(0xFF7A59, 0xE2552B),
-                makePair(0xFFB03A, 0xF08A2E),
-                makePair(0xFFFFFF, 0xFFFFFF),
-                makePair(0x8C6A5E, 0xC9A99C)};
+                makePair(0xEEF3FF, 0x17203A, 0.965, 0.965),
+                makePair(0x3153AD, 0x94B3FF),
+                makePair(0x816700, 0xF0D45F),
+                makePair(0xFFFFFF, 0x391314),
+                makePair(0x755955, 0xD0B1AB)};
             list.push_back(style);
         }
         return list;
@@ -886,6 +885,34 @@ std::filesystem::path activeCandidateStylePath(const std::filesystem::path& data
     return candidateStyleDirectory(dataRoot) / L"active.json";
 }
 
+namespace {
+CandidateStyle resolveActiveStyle(CandidateStyle style) {
+    if (style.id != "fiesta") return style;
+
+    // Older Windows builds saved a full copy of the orange built-in preset.
+    // Upgrade that exact copy in memory; imported or edited skins stay intact.
+    const auto& presets = builtinCandidateStyles();
+    const auto current = std::find_if(presets.begin(), presets.end(),
+        [](const CandidateStyle& preset) { return preset.id == "fiesta"; });
+    if (current == presets.end()) return style;
+    static const std::string legacyDocument = [&] {
+        CandidateStyle legacy = *current;
+        legacy.background = makePair(0xFFF7EC, 0x2A1A18, 0.985, 0.985);
+        legacy.text = makePair(0x3A2622, 0xFBEDE4);
+        legacy.accent = makePair(0xFF7A59, 0xFF8E6E);
+        legacy.decoration = CandidateDecoration{
+            makePair(0xFFE9D6, 0x331F1C, 0.985, 0.985),
+            makePair(0xFF7A59, 0xE2552B),
+            makePair(0xFFB03A, 0xF08A2E),
+            makePair(0xFFFFFF, 0xFFFFFF),
+            makePair(0x8C6A5E, 0xC9A99C)};
+        return serializeCandidateStyle(legacy, false);
+    }();
+    if (serializeCandidateStyle(style, false) == legacyDocument) return *current;
+    return style;
+}
+} // namespace
+
 CandidateStyle loadActiveCandidateStyle(const std::filesystem::path& dataRoot) {
     const auto& builtin = builtinCandidateStyles();
     std::string contents;
@@ -893,7 +920,7 @@ CandidateStyle loadActiveCandidateStyle(const std::filesystem::path& dataRoot) {
     CandidateStyle style;
     std::string error;
     if (!parseCandidateStyle(contents, style, error)) return builtin.front();
-    return style;
+    return resolveActiveStyle(std::move(style));
 }
 
 CandidateStyleCatalog loadCandidateStyleCatalog(const std::filesystem::path& dataRoot) {
@@ -908,7 +935,7 @@ CandidateStyleCatalog loadCandidateStyleCatalog(const std::filesystem::path& dat
         if (readStyleFile(activeCandidateStylePath(dataRoot), contents)) {
             CandidateStyle parsed;
             std::string error;
-            if (parseCandidateStyle(contents, parsed, error)) catalog.active = parsed;
+            if (parseCandidateStyle(contents, parsed, error)) catalog.active = resolveActiveStyle(std::move(parsed));
             else catalog.notice = L"上次使用的皮肤无法读取，已回退到「系统简约」；原文件仍保留。";
         }
     }

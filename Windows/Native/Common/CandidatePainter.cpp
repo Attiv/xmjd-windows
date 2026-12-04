@@ -50,6 +50,27 @@ void fillRounded(Graphics& graphics, const Rect& rect, int radius, const Color& 
     graphics.FillPath(&brush, &path);
 }
 
+void fillFiestaHighlight(Graphics& graphics, const Rect& rect, int radius,
+                         const Color& start, const Color& middle, const Color& end) {
+    // Mac draws its 0 / 0.58 / 1 ramp across 2.4 item widths, then clips to
+    // the item. Drawing the gold stop at the visible edge changes the look.
+    constexpr REAL horizontal = 0.9063078f; // cos(25°)
+    constexpr REAL vertical = 0.4226183f;   // sin(25°), screen Y goes down
+    const REAL length = rect.Width * 2.4f * horizontal + rect.Height * vertical;
+    const PointF origin(static_cast<REAL>(rect.X), static_cast<REAL>(rect.Y));
+    const PointF gradientEnd(origin.X + length * horizontal, origin.Y + length * vertical);
+    LinearGradientBrush brush(origin, gradientEnd, start, end);
+    const Color colors[] = {start, middle, end};
+    const REAL positions[] = {0.0f, 0.58f, 1.0f};
+    if (brush.SetInterpolationColors(colors, positions, 3) != Ok) {
+        fillRounded(graphics, rect, radius, start, middle);
+        return;
+    }
+    GraphicsPath path;
+    buildRoundedPath(path, rect, radius);
+    graphics.FillPath(&brush, &path);
+}
+
 // 由外向内叠若干层低透明度圆角矩形，合成一条柔和的投影。层数少、单层很淡，
 // 叠出来的边缘在浅色和深色底上都看不出台阶。
 void paintShadow(Graphics& graphics, const Rect& panel, int radius, int margin, bool dark) {
@@ -136,6 +157,7 @@ bool paintCandidateSurface(Graphics& graphics, POINT origin, const std::wstring&
     const Color selectedText = style.decoration
         ? pairColor(style.decoration->selectedText, dark, opacity)
         : Color(255, 255, 255, 255);
+    const bool fiesta = style.id == "fiesta" && style.decoration.has_value();
     const Color secondary = style.decoration
         ? pairColor(style.decoration->secondaryText, dark, 1.0)
         : pairColor(style.text, dark, 0.7);
@@ -146,14 +168,16 @@ bool paintCandidateSurface(Graphics& graphics, POINT origin, const std::wstring&
         const CandidateBox& box = layout.items[index];
         const bool isSelected = index == highlighted;
         if (isSelected) {
-            const Color start = style.decoration
+            const Color accent = pairColor(style.accent, dark, opacity);
+            const Color middle = style.decoration
                 ? pairColor(style.decoration->highlightMiddle, dark, opacity)
-                : pairColor(style.accent, dark, opacity);
+                : accent;
             const Color end = style.decoration
                 ? pairColor(style.decoration->highlightEnd, dark, opacity)
-                : start;
-            fillRounded(graphics, Rect(panel.X + box.x, panel.Y + box.y, box.width, box.height),
-                        itemRadius, start, end);
+                : middle;
+            const Rect item(panel.X + box.x, panel.Y + box.y, box.width, box.height);
+            if (fiesta) fillFiestaHighlight(graphics, item, itemRadius, accent, middle, end);
+            else fillRounded(graphics, item, itemRadius, middle, end);
         }
         REAL cursor = static_cast<REAL>(panel.X + box.x + metrics.padX);
         const REAL baseline = static_cast<REAL>(panel.Y + box.y);
@@ -172,7 +196,10 @@ bool paintCandidateSurface(Graphics& graphics, POINT origin, const std::wstring&
         cursor += textWidth;
         if (style.showComments && !items[index].comment.empty()) {
             cursor += metrics.commentGap;
-            drawText(graphics, items[index].comment, face, metrics.labelSize, secondary, cursor, baseline,
+            const Color comment = fiesta && isSelected
+                ? pairColor(style.decoration->selectedText, dark, opacity * 0.82)
+                : secondary;
+            drawText(graphics, items[index].comment, face, metrics.labelSize, comment, cursor, baseline,
                      static_cast<REAL>(panel.X + layout.width - cursor - metrics.padding), rowHeight);
         }
     }
