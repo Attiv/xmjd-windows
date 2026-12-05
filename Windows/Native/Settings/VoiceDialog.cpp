@@ -6,11 +6,12 @@
 #include "VoiceShortcutHook.h"
 #include "VoiceTarget.h"
 
+#include <shellapi.h>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
-#include <cstring>
 #include <memory>
 #include <thread>
 #include <utility>
@@ -22,8 +23,13 @@ constexpr UINT_PTR kTick = 1;
 constexpr int kSpeak = 1;
 constexpr int kCancel = 2;
 constexpr UINT kShortcutEvent = WM_APP + 33;
+constexpr UINT kTrayEvent = WM_APP + 34;
+constexpr UINT kShowSettings = WM_APP + 35;
+constexpr UINT kOpenFromTray = 1;
+constexpr UINT kExitFromTray = 2;
 constexpr unsigned kResultLimit = 64000;
 enum class Phase { Preparing, Recording, Recognizing, Done };
+enum class MeterMode { Hidden, Listening, Transcribing };
 
 struct HandleCloser { void operator()(HANDLE value) const { CloseHandle(value); } };
 using Handle = std::unique_ptr<void, HandleCloser>;
@@ -39,23 +45,6 @@ std::wstring readField(HWND dialog, int id) {
 void trim(std::wstring& value) {
     const auto first = value.find_first_not_of(L" \t\r\n");
     value = first == std::wstring::npos ? L"" : value.substr(first, value.find_last_not_of(L" \t\r\n") - first + 1);
-}
-
-bool copyText(HWND owner, std::wstring_view text) {
-    if (text.empty() || !OpenClipboard(owner)) return false;
-    const auto size = (text.size() + 1) * sizeof(wchar_t);
-    auto data = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size);
-    bool success = false;
-    if (data) {
-        if (auto* target = GlobalLock(data)) {
-            std::memcpy(target, text.data(), text.size() * sizeof(wchar_t));
-            GlobalUnlock(data);
-            success = EmptyClipboard() && SetClipboardData(CF_UNICODETEXT, data);
-        }
-        if (!success) GlobalFree(data);
-    }
-    CloseClipboard();
-    return success;
 }
 
 struct Job {
@@ -119,12 +108,24 @@ std::wstring failure(const Job& job) {
 }
 
 struct Meter {
-    bool listening = false;
+    MeterMode mode = MeterMode::Hidden;
     bool animate = true;
     double level = 0;
+    ULONGLONG started = 0;
+    double progress = 0;
 
-    bool update(unsigned value) {
-        if (!listening || !animate) return false;
+    void set(MeterMode next, ULONGLONG now) {
+        mode = next;
+        started = now;
+        level = progress = 0;
+    }
+
+    bool update(unsigned value, ULONGLONG now) {
+        if (!animate || mode == MeterMode::Hidden) return false;
+        if (mode == MeterMode::Transcribing) {
+            progress = double((now - started) % 960) / 960.0;
+            return true;
+        }
         const double goal = value / 100.0;
         const double delta = goal - level;
         if (std::abs(delta) < 0.008) return false;
@@ -132,20 +133,25 @@ struct Meter {
         return true;
     }
 
+    double barHeight(int bar) const {
+        constexpr std::array<double, 5> weight{0.43, 0.72, 1.0, 0.74, 0.46};
+        if (mode == MeterMode::Transcribing && animate)
+            return 0.40 + 0.25 * std::cos(6.28318530718 * (progress - 0.16 * bar));
+        return 0.14 + 0.75 * (animate ? level : 0.55) * weight[bar];
+    }
+
     void paint(const DRAWITEMSTRUCT& item) const {
         const RECT rect = item.rcItem;
         FillRect(item.hDC, &rect, GetSysColorBrush(COLOR_3DFACE));
-        if (!listening) return;
-        constexpr std::array<double, 5> weight{0.43, 0.72, 1.0, 0.74, 0.46};
+        if (mode == MeterMode::Hidden) return;
         const int width = rect.right - rect.left, height = rect.bottom - rect.top;
         const int barWidth = std::max(1, width / 10);
         const int step = std::max(1, width / 6);
         const int left = rect.left + (width - 4 * step - barWidth) / 2;
-        const double amplitude = animate ? level : 0.55;
         const auto oldPen = SelectObject(item.hDC, GetStockObject(NULL_PEN));
         const auto oldBrush = SelectObject(item.hDC, GetSysColorBrush(COLOR_HIGHLIGHT));
         for (int i = 0; i < 5; ++i) {
-            const int length = std::clamp(int(std::lround(height * (0.14 + 0.75 * amplitude * weight[i]))),
+            const int length = std::clamp(int(std::lround(height * barHeight(i))),
                 1, std::max(1, height));
             const int x = left + i * step, y = rect.top + (height - length) / 2;
             RoundRect(item.hDC, x, y, x + barWidth, y + length, barWidth, barWidth);
@@ -173,8 +179,8 @@ Dialog* g_voice = nullptr;
 
 class Dialog {
 public:
-    Dialog(HINSTANCE instance, bool selfTest, std::function<bool(HWND)> preview)
-        : instance_(instance), selfTest_(selfTest), preview_(std::move(preview)) {}
+    Dialog(HINSTANCE instance, bool selfTest, std::function<bool(HWND)> preview, bool backgroundTest)
+        : instance_(instance), selfTest_(selfTest), preview_(std::move(preview)), backgroundTest_(backgroundTest) {}
 
     int run() {
         const auto value = DialogBoxParamW(instance_, MAKEINTRESOURCEW(IDD_VOICE), nullptr, procedure,
@@ -215,6 +221,12 @@ private:
                 present = present && GetDlgItem(window_, id);
             present = present && readField(window_, IDC_VOICE_SHORTCUT) == shortcutLabel(VoiceShortcut{});
             present = present && readField(window_, IDC_VOICE_SILENCE) == L"3";
+            Meter motion;
+            motion.set(MeterMode::Transcribing, 1000);
+            const double first = motion.barHeight(0);
+            present = present && motion.update(0, 1240) && motion.barHeight(0) != first;
+            motion.animate = false;
+            present = present && !motion.update(0, 1480);
             if (present && preview_) {
                 const int outside = GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 32;
                 const auto inspect = [&](HWND window) {
@@ -226,16 +238,18 @@ private:
                     return ok;
                 };
                 present = inspect(window_);
-                meter_.listening = true;
-                meter_.level = 0.82;
-                SetDlgItemTextW(bubble_, IDC_VOICE_BUBBLE, L"正在聆听 · 静音 3 秒后自动结束");
+                meter_.set(MeterMode::Transcribing, 1000);
+                meter_.update(0, 1240);
+                SetDlgItemTextW(bubble_, IDC_VOICE_BUBBLE, L"静音结束 · 正在转写…");
                 present = present && inspect(bubble_);
             }
+            if (present && backgroundTest_) present = testBackground();
             EndDialog(window_, present ? 1 : 0);
             return TRUE;
         }
         g_voice = this;
         SetPropW(window_, kDialogProperty, reinterpret_cast<HANDLE>(1));
+        taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
         const auto loaded = loadProfile(profile_);
         profileReady_ = loaded == ProfileStatus::Ready;
         draftShortcut_ = profile_.shortcut;
@@ -278,10 +292,13 @@ private:
             registered_ = shortcutHook_.start(window_, kShortcutEvent, shortcutGeneration_, shortcut,
                                                profile_.holdToTalk, false);
         }
+        SetDlgItemTextW(window_, IDCANCEL, registered_ ? L"收起设置" : L"关闭");
         if (showStatus) {
             if (!registered_) status(L"快捷键被占用或不可用；请录制另一组合后保存。", false);
             else status(L"已启用：" + shortcutLabel(shortcut) +
-                (profile_.holdToTalk ? L"。按住说话，松开转写。" : L"。按一次开始，再按一次转写。"), false);
+                (profile_.holdToTalk ? L"。按住说话，松开转写。" :
+                    modifierOnly(shortcut) ? L"。单独按下并松开后开始；再按一次结束。" :
+                    L"。按一次开始，再按一次转写。"), false);
         }
         return registered_;
     }
@@ -372,11 +389,10 @@ private:
         EnableWindow(GetDlgItem(window_, IDC_VOICE_COPY), !job_ && !lastText_.empty());
     }
 
-    void status(const std::wstring& value, bool notify, bool persistent = false, bool listening = false) {
+    void status(const std::wstring& value, bool notify, bool persistent = false, MeterMode mode = MeterMode::Hidden) {
         SetDlgItemTextW(window_, IDC_VOICE_STATE, value.c_str());
         if (!notify || !bubble_) return;
-        meter_.listening = listening;
-        if (!listening) meter_.level = 0;
+        meter_.set(mode, GetTickCount64());
         InvalidateRect(GetDlgItem(bubble_, IDC_VOICE_METER), nullptr, FALSE);
         SetDlgItemTextW(bubble_, IDC_VOICE_BUBBLE, value.c_str());
         POINT cursor{};
@@ -384,7 +400,8 @@ private:
         MONITORINFO monitor{sizeof(monitor)};
         RECT bounds{};
         GetWindowRect(bubble_, &bounds);
-        if (GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &monitor))
+        const auto display = MonitorFromWindow(target_ ? target_->foreground : GetForegroundWindow(), MONITOR_DEFAULTTONULL);
+        if (GetMonitorInfoW(display ? display : MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &monitor))
             SetWindowPos(bubble_, HWND_TOPMOST, monitor.rcWork.right - (bounds.right - bounds.left) - 16,
                 monitor.rcWork.bottom - (bounds.bottom - bounds.top) - 20, 0, 0,
                 SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOOWNERZORDER);
@@ -395,12 +412,19 @@ private:
         auto* self = g_voice;
         if (!self || !self->target_) return;
         const auto& target = *self->target_;
-        if ((event == EVENT_SYSTEM_FOREGROUND && hwnd != target.foreground) ||
-            (event == EVENT_OBJECT_FOCUS && hwnd != target.edit) ||
+        if (event == EVENT_SYSTEM_FOREGROUND) {
+            if (hwnd != target.foreground) self->targetLost_ = true;
+        } else if (target.accessible) {
+            // Web views share one HWND between many elements. Object events
+            // are a signal to recheck the actual editor, not its window alone.
+            if (event == EVENT_OBJECT_FOCUS || event == EVENT_OBJECT_VALUECHANGE ||
+                event == EVENT_OBJECT_TEXTSELECTIONCHANGED || (event == EVENT_OBJECT_DESTROY && hwnd == target.edit))
+                self->targetCheckPending_ = true;
+        } else if ((event == EVENT_OBJECT_FOCUS && hwnd != target.edit) ||
             (hwnd == target.edit && (event == EVENT_OBJECT_VALUECHANGE || event == EVENT_OBJECT_TEXTSELECTIONCHANGED ||
-                (event == EVENT_OBJECT_DESTROY && object == OBJID_WINDOW && child == 0) ||
-                (event == EVENT_OBJECT_LOCATIONCHANGE && object == OBJID_CARET))))
+                (event == EVENT_OBJECT_DESTROY && object == OBJID_WINDOW && child == 0)))) {
             self->targetLost_ = true;
+        }
     }
 
     void stopWatch() {
@@ -410,7 +434,7 @@ private:
     }
 
     void speak() {
-        if (closing_ || capturingShortcut_ || !timerReady_) return;
+        if (selfTest_ || closing_ || capturingShortcut_ || !timerReady_) return;
         if (job_) {
             if (!profile_.holdToTalk && (seenPhase_ == Phase::Recording || seenPhase_ == Phase::Preparing)) stop();
             return;
@@ -419,16 +443,17 @@ private:
         const auto target = captureTarget(true);
         if (profile_.holdToTalk && !shortcutHeld(profile_.shortcut)) return;
         if (!target.canRecord) {
-            status(L"请先聚焦可访问的非密码输入框，再使用语音。", true);
+            status(L"请先点击可访问的文字输入框；密码框不录音。", true);
             return;
         }
         target_ = target.edit;
         targetLost_ = false;
+        targetCheckPending_ = false;
         if (target_) {
             foregroundHook_ = SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, nullptr,
                 observed, 0, 0, WINEVENT_OUTOFCONTEXT);
             fieldHook_ = SetWinEventHook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_TEXTSELECTIONCHANGED,
-                nullptr, observed, target_->process, 0, WINEVENT_OUTOFCONTEXT);
+                nullptr, observed, target_->editProcess, 0, WINEVENT_OUTOFCONTEXT);
             if (!foregroundHook_ || !fieldHook_) targetLost_ = true;
         }
         job_ = std::make_unique<Job>();
@@ -479,11 +504,14 @@ private:
             lastText_ = std::move(job_->result.text);
             SetDlgItemTextW(window_, IDC_VOICE_RESULT, lastText_.c_str());
             const auto delivered = target_ && !targetLost_
-                ? deliverToEdit(*target_, lastText_) : Delivery::Unchanged;
+                ? deliverToEdit(*target_, lastText_, window_) : Delivery::Unchanged;
             if (delivered == Delivery::Inserted) status(L"语音已输入。", true);
             else if (delivered == Delivery::InsertedCaretUnknown) status(L"语音已输入，未能确认光标位置。", true);
+            else if (delivered == Delivery::Partial) status(L"上屏已停止，可能只输入了部分文字。完整结果已保留。", true);
             else if (delivered == Delivery::Unconfirmed) status(L"无法确认是否已输入。结果已保留，请先检查原输入框。", true);
-            else if (copyText(window_, lastText_)) status(L"结果已复制，可按 Ctrl + V 粘贴。", true);
+            else if (delivered == Delivery::ClipboardOnly || copyVoiceText(window_, lastText_))
+                status(targetLost_ ? L"原输入位置已变化。结果已复制，可手动粘贴。" :
+                    L"当前输入框未自动写入。结果已复制，可按 Ctrl + V 粘贴。", true);
             else status(L"剪贴板暂不可用。结果已保留，可点击「复制结果」。", true);
         }
         target_.reset();
@@ -497,6 +525,8 @@ private:
             hideBubbleAfter_ = 0;
         }
         if (!job_) return;
+        if (target_ && !targetLost_ && std::exchange(targetCheckPending_, false) && !accessibleTargetUnchanged(*target_))
+            targetLost_ = true;
         const auto phase = job_->phase.load();
         if (phase == Phase::Done) {
             finalize();
@@ -507,19 +537,91 @@ private:
             seenPhase_ = phase;
             if (phase == Phase::Recording)
                 status(L"正在聆听 · 静音 " + std::to_wstring(profile_.silenceSeconds) + L" 秒后自动结束",
-                    true, true, true);
+                    true, true, MeterMode::Listening);
             else if (phase == Phase::Recognizing)
-                status(job_->endedBySilence ? L"静音结束 · 正在转写…" : L"正在转写…", true, true);
+                status(job_->endedBySilence ? L"静音结束 · 正在转写…" : L"正在转写…",
+                    true, true, MeterMode::Transcribing);
             updateControls();
         }
-        if (phase == Phase::Recording && bubble_ && IsWindowVisible(bubble_) &&
-            meter_.update(job_->level.load(std::memory_order_relaxed)))
+        if (bubble_ && IsWindowVisible(bubble_) &&
+            meter_.update(job_->level.load(std::memory_order_relaxed), GetTickCount64()))
             InvalidateRect(GetDlgItem(bubble_, IDC_VOICE_METER), nullptr, FALSE);
         if (profile_.holdToTalk && (phase == Phase::Preparing || phase == Phase::Recording) &&
             !shortcutHeld(profile_.shortcut)) stop();
     }
 
-    void close() {
+    NOTIFYICONDATAW trayIcon() const {
+        NOTIFYICONDATAW icon{sizeof(icon)};
+        icon.hWnd = window_;
+        icon.uID = 1;
+        icon.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE;
+        icon.uCallbackMessage = kTrayEvent;
+        icon.hIcon = LoadIconW(instance_, MAKEINTRESOURCEW(1));
+        if (!icon.hIcon) icon.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+        wcscpy_s(icon.szTip, L"星猫键道 · 语音输入");
+        return icon;
+    }
+
+    void removeTray() {
+        if (!trayAdded_) return;
+        auto icon = trayIcon();
+        Shell_NotifyIconW(NIM_DELETE, &icon);
+        trayAdded_ = false;
+    }
+
+    void showSettings() {
+        ShowWindow(window_, SW_RESTORE);
+        removeTray();
+        SetForegroundWindow(window_);
+    }
+
+    void hideSettings() {
+        auto icon = trayIcon();
+        if (!trayAdded_) trayAdded_ = Shell_NotifyIconW(NIM_ADD, &icon) != FALSE;
+        // If Explorer is unavailable, leave a visible taskbar entry to reopen.
+        ShowWindow(window_, trayAdded_ ? SW_HIDE : SW_MINIMIZE);
+    }
+
+    void trayMenu() {
+        const auto menu = CreatePopupMenu();
+        if (!menu) return;
+        AppendMenuW(menu, MF_STRING, kOpenFromTray, L"打开语音设置");
+        AppendMenuW(menu, MF_STRING, kExitFromTray, L"退出语音（停用快捷键）");
+        POINT cursor{};
+        GetCursorPos(&cursor);
+        SetForegroundWindow(window_);
+        const auto command = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            cursor.x, cursor.y, 0, window_, nullptr);
+        DestroyMenu(menu);
+        PostMessageW(window_, WM_NULL, 0, 0);
+        if (command == kOpenFromTray) showSettings();
+        else if (command == kExitFromTray) exitVoice();
+    }
+
+    bool testBackground() {
+        profileReady_ = true;
+        profile_.shortcut = {0, VK_RCONTROL};
+        if (!registerShortcut(false)) return false;
+        SetWindowPos(window_, nullptr, GetSystemMetrics(SM_XVIRTUALSCREEN) + GetSystemMetrics(SM_CXVIRTUALSCREEN) + 32,
+            0, 0, 0, SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOSIZE | SWP_SHOWWINDOW);
+        const auto generation = shortcutGeneration_;
+        SendMessageW(window_, WM_CLOSE, 0, 0);
+        const bool hidden = registered_ && shortcutGeneration_ == generation &&
+            (trayAdded_ ? !IsWindowVisible(window_) : IsIconic(window_) != FALSE);
+        SendMessageW(window_, kShowSettings, 0, 0);
+        return hidden && registered_ && shortcutGeneration_ == generation && !trayAdded_ &&
+            IsWindowVisible(window_) && !IsIconic(window_);
+    }
+
+    void dismissSettings() {
+        if (capturingShortcut_) finishShortcutCapture({});
+        if (!registered_) return exitVoice();
+        if (job_) cancel();
+        hideSettings();
+    }
+
+    void exitVoice() {
+        unregisterShortcut();
         if (!job_) EndDialog(window_, 0);
         else {
             closing_ = true;
@@ -548,9 +650,21 @@ private:
     }
 
     INT_PTR message(UINT message, WPARAM w, LPARAM l) {
+        if (taskbarCreated_ && message == taskbarCreated_ && trayAdded_) {
+            trayAdded_ = false;
+            hideSettings();
+            return TRUE;
+        }
         switch (message) {
         case kShortcutEvent:
             shortcutEvent(w);
+            return TRUE;
+        case kShowSettings:
+            showSettings();
+            return TRUE;
+        case kTrayEvent:
+            if (w == 1 && l == WM_LBUTTONUP) showSettings();
+            else if (w == 1 && l == WM_RBUTTONUP) trayMenu();
             return TRUE;
         case WM_ACTIVATE:
             if (LOWORD(w) == WA_INACTIVE && capturingShortcut_) finishShortcutCapture({});
@@ -572,17 +686,21 @@ private:
             case IDC_VOICE_RECORD_SHORTCUT: recordShortcut(); return TRUE;
             case IDCANCEL:
                 if (!l && capturingShortcut_) finishShortcutCapture({});
-                else if (job_ && !l && !closing_) cancel(); else close();
+                else if (job_ && !l && !closing_) cancel(); else dismissSettings();
                 return TRUE;
             case IDC_VOICE_STOP: stop(); return TRUE;
             case IDC_VOICE_CANCEL: cancel(); return TRUE;
             case IDC_VOICE_COPY:
-                if (!job_) status(copyText(window_, lastText_) ? L"结果已复制。" : L"剪贴板暂不可用，请重试。", false);
+                if (!job_) status(copyVoiceText(window_, lastText_) ? L"结果已复制。" : L"剪贴板暂不可用，请重试。", false);
                 return TRUE;
             }
             break;
-        case WM_CLOSE: close(); return TRUE;
+        case WM_CLOSE: dismissSettings(); return TRUE;
+        case WM_ENDSESSION:
+            if (w) exitVoice();
+            return TRUE;
         case WM_DESTROY:
+            removeTray();
             KillTimer(window_, kTick);
             stopWatch();
             unregisterShortcut();
@@ -603,6 +721,9 @@ private:
     Meter meter_;
     bool selfTest_;
     std::function<bool(HWND)> preview_;
+    bool backgroundTest_;
+    bool trayAdded_ = false;
+    UINT taskbarCreated_ = 0;
     bool timerReady_ = true;
     bool registered_ = false;
     bool registeredHotKey_ = false;
@@ -611,6 +732,7 @@ private:
     bool escapeRegistered_ = false;
     bool closing_ = false;
     bool targetLost_ = false;
+    bool targetCheckPending_ = false;
     ULONGLONG hideBubbleAfter_ = 0;
     HWINEVENTHOOK foregroundHook_ = nullptr;
     HWINEVENTHOOK fieldHook_ = nullptr;
@@ -626,13 +748,15 @@ private:
 
 BOOL CALLBACK raiseDialog(HWND window, LPARAM) {
     if (!GetPropW(window, kDialogProperty)) return TRUE;
-    if (IsIconic(window)) ShowWindow(window, SW_RESTORE);
-    SetForegroundWindow(window);
+    DWORD process = 0;
+    GetWindowThreadProcessId(window, &process);
+    if (process) AllowSetForegroundWindow(process);
+    PostMessageW(window, kShowSettings, 0, 0);
     return FALSE;
 }
 } // namespace
 
-int runVoiceDialog(HINSTANCE instance, bool selfTest, std::function<bool(HWND)> preview) {
+int runVoiceDialog(HINSTANCE instance, bool selfTest, std::function<bool(HWND)> preview, bool backgroundTest) {
     Handle singleton;
     if (!selfTest) {
         singleton.reset(CreateMutexW(nullptr, TRUE, L"Local\\XMJD.Voice.SingleInstance"));
@@ -642,5 +766,5 @@ int runVoiceDialog(HINSTANCE instance, bool selfTest, std::function<bool(HWND)> 
             return 0;
         }
     }
-    return Dialog(instance, selfTest, std::move(preview)).run();
+    return Dialog(instance, selfTest, std::move(preview), backgroundTest).run();
 }

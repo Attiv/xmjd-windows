@@ -299,16 +299,21 @@ The API voice feature lives in `Native/Voice` (x64 only) and runs in a separate
 `XMJDSettings --voice` process. It uses a Credential Manager-backed profile,
 registers a configurable Windows shortcut, and records 16 kHz mono PCM WAV
 in memory. It implements the Mac-compatible multipart and DashScope API
-contracts with cancellable WinHTTP requests. Only a verified, unchanged
-standard Win32 Edit control can be modified automatically; other eligible
-targets get the transcript via clipboard or the result field. There is no
-unverified write or simulated paste, and no auto-retry after a possible write.
+contracts with cancellable WinHTTP requests. Verified, unchanged Win32
+Edit/RichEdit controls use selection replacement. UI Automation value writes
+remain limited to empty fields and verified plain text selections. Chrome/Edge
+and Notepad4 can accept a window-scoped paste after snapshot validation.
+Other Chromium widgets can receive bounded single-line text messages at the
+verified original HWND, with element checks and read-back. Unresolved targets
+use clipboard or the result field. No global synthetic shortcuts, focus
+stealing, or automatic retries after an uncertain write.
 The capture worker uses a 3 s default silence endpoint (configurable from
 1–30 s), skips upload when it never detects speech, and feeds a smoothed
-level meter that stays still when Windows animations are disabled.
-Loopback and window-resource tests do not open a microphone or call an
-external service. Real-device recording and cross-app behavior still need
-desktop acceptance. Offline speech and translation are separate follow-ups.
+level meter. Waiting for recognition uses a separate indeterminate animation;
+both are static when Windows animations are disabled. Loopback and desktop
+fixture tests do not open a microphone or call an external service. Physical
+hotkeys and real-device recording still need desktop acceptance. Offline
+speech and translation are separate follow-ups.
 
 - Use Windows audio capture, appropriate hotkey APIs, Credential Manager/DPAPI
   and UI Automation. Prefer `RegisterHotKey` for supported combinations; add a
@@ -317,7 +322,10 @@ desktop acceptance. Offline speech and translation are separate follow-ups.
   Side-specific and modifier-only gestures run on a dedicated input-hook
   thread in the voice companion. Standalone modifiers are never swallowed:
   tap gestures fire on release, while a hold is cancelled if the modifier
-  becomes part of another keyboard or mouse shortcut.
+  becomes part of another keyboard or mouse shortcut. Closing enabled voice
+  settings keeps the shortcut active; exit is explicit via the tray. The main
+  Notepad4 Scintilla document can use direct window paste only when its
+  document identity, text, and ordinary UTF-8 selection still match.
 - Match AI/STT request formats and profile semantics from the cited Swift
   protocols with request fixtures. No API keys in plain settings, scheme files,
   TIP IPC, logs or diagnostics. Ordinary input never triggers network requests.

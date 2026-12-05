@@ -1,4 +1,7 @@
 #include <winsock2.h>
+#include <objbase.h>
+#include <UIAutomation.h>
+#include <wrl/client.h>
 
 #include "VoiceCapture.h"
 #include "VoiceProfile.h"
@@ -346,7 +349,101 @@ int checkShortcut() {
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    // Opt-in interactive fixture only. The PID guard prevents probing or
+    // typing into any unrelated foreground application.
+    if (argc == 4 && std::string_view(argv[1]) == "--desktop-target-fixture") {
+        DWORD process = 0;
+        GetWindowThreadProcessId(GetForegroundWindow(), &process);
+        CHECK(process && process == std::strtoul(argv[2], nullptr, 10));
+        const auto mode = std::string_view(argv[3]);
+        CHECK(mode == "native" || mode == "rich" || mode == "rich-multiline" ||
+              mode == "accessible" || mode == "selected" || mode == "password" || mode == "notepad4" ||
+              mode == "notepad4-paste" || mode == "electron" || mode == "electron-switch" || mode == "browser-paste");
+        CHECK(SUCCEEDED(CoInitializeEx(nullptr, COINIT_MULTITHREADED)));
+        const auto test = [&]() -> int {
+            const auto target = captureTarget(true);
+            if (mode == "password") {
+                CHECK(!target.canRecord && !target.edit);
+                return 0;
+            }
+            CHECK(target.canRecord);
+            if (mode == "notepad4") {
+                CHECK(target.edit && target.edit->method == EditMethod::ScintillaPaste);
+                return 0;
+            }
+            CHECK(target.edit && target.edit->process == process);
+            const bool electron = mode == "electron" || mode == "electron-switch";
+            const bool browser = mode == "browser-paste";
+            const bool scintilla = mode == "notepad4-paste";
+            CHECK(bool(target.edit->accessible) == (mode == "accessible" || mode == "selected" || electron || browser));
+            if (mode == "accessible" || scintilla) {
+                CHECK(target.edit->text.empty());
+            } else if (mode == "rich-multiline") {
+                CHECK(target.edit->text == L"AB\rCD");
+                CHECK(target.edit->selectionStart == 3 && target.edit->selectionEnd == 4);
+            } else {
+                CHECK(electron || browser ? target.edit->text.compare(0, 3, L"ABC") == 0 : target.edit->text == L"ABC");
+                CHECK(target.edit->selectionStart == 1 && target.edit->selectionEnd == 2);
+            }
+            if (electron) CHECK(target.edit->method == EditMethod::WindowText);
+            if (browser) CHECK(target.edit->method == EditMethod::BrowserPaste);
+            if (scintilla) CHECK(target.edit->method == EditMethod::ScintillaPaste);
+            if (electron) CHECK(deliverToEdit(*target.edit, L"must not\nsend") == Delivery::Unchanged);
+            auto changed = *target.edit;
+            changed.selectionEnd += 1;
+            CHECK(deliverToEdit(changed, L"must not write") == Delivery::Unchanged);
+            if (mode == "electron-switch") {
+                using Microsoft::WRL::ComPtr;
+                ComPtr<IUIAutomation> automation;
+                ComPtr<IUIAutomationElement> root, other;
+                ComPtr<IUIAutomationCondition> condition;
+                CHECK(SUCCEEDED(CoCreateInstance(__uuidof(CUIAutomation8), nullptr, CLSCTX_INPROC_SERVER,
+                    IID_PPV_ARGS(automation.GetAddressOf()))));
+                CHECK(SUCCEEDED(automation->ElementFromHandle(target.edit->foreground, root.GetAddressOf())) && root);
+                VARIANT name{};
+                name.vt = VT_BSTR;
+                name.bstrVal = SysAllocString(L"XMJD fixture alternate");
+                const auto status = automation->CreatePropertyCondition(UIA_NamePropertyId, name, condition.GetAddressOf());
+                VariantClear(&name);
+                CHECK(SUCCEEDED(status) && condition);
+                CHECK(SUCCEEDED(root->FindFirst(TreeScope_Subtree, condition.Get(), other.GetAddressOf())) && other);
+                CHECK(SUCCEEDED(other->SetFocus()));
+                BOOL focused = FALSE;
+                for (int i = 0; i < 25 && !focused; ++i) {
+                    Sleep(15);
+                    CHECK(SUCCEEDED(other->get_CurrentHasKeyboardFocus(&focused)));
+                }
+                CHECK(focused);
+                CHECK(deliverToEdit(*target.edit, L"must not write") == Delivery::Unchanged);
+                return 0;
+            }
+            // Clipboard fixtures run only on an empty clipboard; never read or
+            // destroy a user's existing clipboard to run this smoke test.
+            HWND clipboard = nullptr;
+            if (browser || scintilla) {
+                CHECK(CountClipboardFormats() == 0);
+                clipboard = CreateWindowExW(0, L"Static", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
+                CHECK(clipboard);
+            }
+            const auto deliveryText = electron ? L"\u6D4B\u8BD5 Windows \u8BED\u97F3\U0001F3A4"
+                : mode == "rich-multiline" || scintilla ? L"\u6D4B\n\u8BD5" : L"\u6D4B\u8BD5";
+            const auto delivered = deliverToEdit(*target.edit, deliveryText, clipboard);
+            if (clipboard) {
+                if (OpenClipboard(clipboard)) {
+                    if (GetClipboardOwner() == clipboard) EmptyClipboard();
+                    CloseClipboard();
+                }
+                DestroyWindow(clipboard);
+            }
+            if (delivered != Delivery::Inserted && delivered != Delivery::InsertedCaretUnknown)
+                std::cerr << "Fixture delivery status=" << static_cast<int>(delivered) << '\n';
+            CHECK(delivered == Delivery::Inserted || delivered == Delivery::InsertedCaretUnknown);
+            return 0;
+        }();
+        CoUninitialize();
+        return test;
+    }
     const auto wav = encodeWav({-32768, 0, 32767});
     if (checkWire(wav) || checkTransport(wav) || checkSettingsAndDelivery() || checkSilence() || checkShortcut()) return 1;
     std::cout << "Voice request, response and cancel tests passed.\n";

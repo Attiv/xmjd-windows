@@ -59,6 +59,14 @@ try {
     if ($null -ne $actualRun -and $actualRun -ne $expectedRunCommand) {
         throw 'A different XMJD startup command exists. No registration changes made.'
     }
+    # A voice companion may still hold the settings executable open after its
+    # window is closed. Stop only processes belonging to this installation.
+    $settingsPath = Join-Path $root 'XMJDSettings.exe'
+    foreach ($settings in @(Get-Process -Name XMJDSettings -ErrorAction SilentlyContinue)) {
+        if ($settings.Path -ne $settingsPath -or $settings.HasExited) { continue }
+        try { $settings.Kill() } catch { if (-not $settings.HasExited) { throw } }
+        if (-not $settings.WaitForExit(3000)) { throw "XMJD Settings did not exit: $settingsPath" }
+    }
     if (-not $anyClass -and $null -eq $registeredHostPath -and $null -eq $actualRun) {
         Write-Output 'This installation is already unregistered; no changes made.'
         return

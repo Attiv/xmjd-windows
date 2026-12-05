@@ -105,7 +105,7 @@ EXSTYLE WS_EX_APPWINDOW
 CAPTION "星猫键道 · 语音输入"
 FONT 9, "Microsoft YaHei UI", 400, 0, 1
 BEGIN
-    LTEXT           "API 转写：按快捷键录音，音频仅发送给下方接口。关窗停用，最小化可继续使用。", -1, 12, 10, 302, 21, SS_NOPREFIX
+    LTEXT           "按快捷键录音，音频仅发送给下方接口。启用后关闭设置会继续在后台运行，可从托盘退出。", -1, 12, 10, 302, 21, SS_NOPREFIX
     LTEXT           "接口 URL", -1, 12, 39, 54, 10, SS_NOPREFIX
     EDITTEXT        IDC_VOICE_URL, 72, 36, 242, 14, ES_AUTOHSCROLL
     LTEXT           "模型", -1, 12, 57, 54, 10, SS_NOPREFIX

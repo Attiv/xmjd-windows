@@ -1975,6 +1975,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     int result = -1;
     if (argc >= 2 && _wcsicmp(argv[1], L"--voice") == 0) {
         result = isElevated() ? 1 : runVoiceDialog(instance, false);
+    } else if (argc == 2 && _wcsicmp(argv[1], L"--self-test-voice-background") == 0) {
+        result = runVoiceDialog(instance, true, {}, true);
     } else if (argc >= 2 && _wcsicmp(argv[1], L"--self-test-voice-ui") == 0) {
         if (argc >= 3) {
             const std::filesystem::path path(argv[2]);
