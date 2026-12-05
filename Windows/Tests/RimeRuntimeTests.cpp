@@ -113,11 +113,12 @@ void testSettingsSchemaWrite() {
             "非法 schema 标识被接受");
 }
 
-void testCorrection(RimeRuntime& runtime, const std::filesystem::path& root, std::string_view code, int strength = 35) {
+void testCorrection(RimeRuntime& runtime, const std::filesystem::path& root, std::string_view code,
+                    int strength = 50, std::string_view extraKeyCode = {}) {
     const auto corrected = runtime.createSession();
     require(runtime.correctionAvailable(corrected), "键道6 私有编译目录缺少纠错组件");
     auto prefs = xmjd::loadCorrectionPreferences(root);
-    require(prefs.enabled && prefs.strength == 35 && prefs.leadTenths == 14, "纠错默认配置未与 Mac 对齐");
+    require(prefs.enabled && prefs.strength == 50 && prefs.leadTenths == 14, "纠错默认配置未与 Mac 对齐");
     if (strength != prefs.strength) {
         prefs.strength = strength;
         require(xmjd::saveCorrectionPreferences(root, prefs), "纠错强度无法保存");
@@ -128,28 +129,32 @@ void testCorrection(RimeRuntime& runtime, const std::filesystem::path& root, std
             (void)runtime.snapshot(corrected);
         }
     };
-    runtime.setCorrectionContext(corrected, "下雨了，你有没有");
-    const auto started = std::chrono::steady_clock::now();
-    spell(code);
-    const auto original = runtime.snapshot(corrected);
-    require(original.correctionPending && !original.candidates.empty(), "键道候选未提交异步纠错；" + describe(original));
-    std::optional<Snapshot> suggested;
-    for (unsigned i = 0; i < 120; ++i) {
-        suggested = runtime.refreshCandidates(corrected);
-        if (!suggested || !suggested->correctionPending) break;
-        std::this_thread::sleep_for(std::chrono::milliseconds(25));
-    }
-    require(suggested && !suggested->correctionPending && suggested->commitText.empty() &&
-            !suggested->candidates.empty() && suggested->candidates.front().text == original.candidates.front().text,
-            "纠错异步结果不可用、改动首选或自动上屏");
-    std::cout << "MSIME candidate latency: " << std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - started).count() << " ms" << std::endl;
-    const auto correction = std::find_if(suggested->candidates.begin(), suggested->candidates.end(),
-        [](const auto& candidate) { return candidate.text == "带伞" && candidate.comment.find("〔纠错〕") != candidate.comment.npos; });
-    require(correction != suggested->candidates.end(), "Mac 示例未出现带伞纠错；" + describe(*suggested));
-    require(runtime.selectCandidate(corrected, static_cast<std::uint32_t>(
-        std::distance(suggested->candidates.begin(), correction))), "无法选择纠错候选");
-    require(runtime.snapshot(corrected).commitText == "带伞", "纠错候选未正常上屏");
+    const auto checkSuggestion = [&](std::string_view input) {
+        runtime.setCorrectionContext(corrected, "下雨了，你有没有");
+        const auto started = std::chrono::steady_clock::now();
+        spell(input);
+        const auto original = runtime.snapshot(corrected);
+        require(original.correctionPending && !original.candidates.empty(), "键道候选未提交异步纠错；" + describe(original));
+        std::optional<Snapshot> suggested;
+        for (unsigned i = 0; i < 120; ++i) {
+            suggested = runtime.refreshCandidates(corrected);
+            if (!suggested || !suggested->correctionPending) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        require(suggested && !suggested->correctionPending && suggested->commitText.empty() &&
+                !suggested->candidates.empty() && suggested->candidates.front().text == original.candidates.front().text,
+                "纠错异步结果不可用、改动首选或自动上屏；" + describe(original));
+        std::cout << "MSIME " << input << " candidate latency: " << std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - started).count() << " ms" << std::endl;
+        const auto correction = std::find_if(suggested->candidates.begin(), suggested->candidates.end(),
+            [](const auto& candidate) { return candidate.text == "带伞" && candidate.comment.find("〔纠错〕") != candidate.comment.npos; });
+        require(correction != suggested->candidates.end(), "未出现带伞纠错；" + describe(*suggested));
+        require(runtime.selectCandidate(corrected, static_cast<std::uint32_t>(
+            std::distance(suggested->candidates.begin(), correction))), "无法选择纠错候选");
+        require(runtime.snapshot(corrected).commitText == "带伞", "纠错候选未正常上屏");
+    };
+    checkSuggestion(code);
+    if (!extraKeyCode.empty()) checkSuggestion(extraKeyCode);
     prefs = xmjd::loadCorrectionPreferences(root);
     require(prefs.enabled && prefs.strength == strength, "纠错强度未保存");
     prefs.enabled = false;
@@ -201,7 +206,8 @@ void testSingleCharacterCorrection(RimeRuntime& runtime, const std::filesystem::
         std::ofstream legacy(root / L"correction.ini", std::ios::binary | std::ios::trunc);
         legacy << "enabled=1\nstrength=35\nlead_tenths=14\n";
     }
-    require(!xmjd::loadCorrectionPreferences(root).singleCharacter, "旧设置错误开启单字纠错");
+    const auto legacy = xmjd::loadCorrectionPreferences(root);
+    require(!legacy.singleCharacter && legacy.strength == 35, "旧设置的强度或两码开关未保留");
     runtime.setCorrectionContext(session, context);
     const auto baseline = spell(code);
     require(!baseline.correctionPending && !baseline.candidates.empty() && !hasCorrection(baseline) &&
@@ -492,9 +498,9 @@ void testRuntime(const std::filesystem::path& hostDirectory, const std::filesyst
     requireEmpty(runtime.snapshot(session));
     require(deliveredCommits == 4 && deliveredText == "你不n個", "上屏次数或汇总文本异常");
 
-    stage = "使用 Mac 原模型修正邻键误按";
+    stage = "使用 Mac 原模型修正邻键误按和多按一个键";
     // The bundled dictionary has 岱山 at dhef; the Mac demo uses a newer dictionary.
-    testCorrection(runtime, root, "dhef");
+    testCorrection(runtime, root, "dhef", 50, "dhsfa");
     stage = "两码单字：默认关闭、等待期间可上屏、第三键撤回和停顿后提示";
     testSingleCharacterCorrection(runtime, root);
 

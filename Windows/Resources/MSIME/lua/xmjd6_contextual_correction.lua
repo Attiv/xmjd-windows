@@ -1,4 +1,4 @@
--- Build a bounded, code-constrained pool; the Mac app scores it off the key thread.
+-- Build a bounded, code-constrained pool; the host scores it off the key thread.
 -- Every key touching this one on a physical ANSI keyboard (home row offset a
 -- quarter key, bottom row three quarters). shortcut: non-QWERTY system layouts
 -- still use this table; derive it from the active keyboard layout if that matters.
@@ -10,7 +10,7 @@ local NEIGHBORS = {
     x = "sdzc", c = "dfxv", v = "fgcb", b = "ghvn", n = "hjbm",
     m = "jkn",
 }
--- At most 6 keys x 6 neighbors + 5 swaps = 41 lookups per code.
+-- At most 6 keys x 6 neighbors + 5 swaps + 6 deletions = 47 lookups per code.
 local MAX_POOL = 96
 local MAX_LEGAL = 5
 local MAX_INSPECTED = 12
@@ -72,25 +72,37 @@ local function build_pool(input, segment, env, short)
         context:set_property("xmjd6_msime_pool", "")
         return
     end
+    local codes, seen_codes = {}, {}
+    local function add_code(code, exact)
+        if seen_codes[code] then return end
+        seen_codes[code] = true
+        codes[#codes + 1] = { code = code, exact = exact }
+    end
     -- One mistyped key (any surrounding key, any position) or two swapped keys.
-    local codes = {}
     for position = 1, #input do
         local neighbors = NEIGHBORS[input:sub(position, position)] or ""
         for index = 1, #neighbors do
-            codes[#codes + 1] = input:sub(1, position - 1) .. neighbors:sub(index, index)
-                .. input:sub(position + 1)
+            add_code(input:sub(1, position - 1) .. neighbors:sub(index, index) .. input:sub(position + 1), short)
         end
     end
     for position = 1, #input - 1 do
         local left, right = input:sub(position, position), input:sub(position + 1, position + 1)
         if left ~= right then
-            codes[#codes + 1] = input:sub(1, position - 1) .. right .. left .. input:sub(position + 2)
+            add_code(input:sub(1, position - 1) .. right .. left .. input:sub(position + 2), short)
+        end
+    end
+    -- Removing an extra key must yield a complete code, not more predictions.
+    -- Two-key single-character correction never tries a one-letter code.
+    if not short then
+        for position = 1, #input do
+            add_code(input:sub(1, position - 1) .. input:sub(position + 1), true)
         end
     end
     local variants = {}
-    for _, code in ipairs(codes) do
+    for _, variant in ipairs(codes) do
         local hits = {}
-        local translation = translator:query(code, segment)
+        local lookup = variant.exact and env.exact_translator or translator
+        local translation = lookup:query(variant.code, segment)
         if translation then
             local inspected = 0
             for candidate in translation:iter() do
@@ -98,13 +110,13 @@ local function build_pool(input, segment, env, short)
                 -- The full code, or one key short of it (still typing, like bwwl -> bwwlo).
                 -- Longer completions are guesses about keys not yet typed, not typo fixes.
                 if supported(candidate, short) and (candidate.type ~= "completion"
-                    or #((candidate.comment or ""):gsub("[^a-z]", "")) <= 1) then
+                    or (not variant.exact and #((candidate.comment or ""):gsub("[^a-z]", "")) <= 1)) then
                     hits[#hits + 1] = candidate.text
                 end
                 if inspected >= MAX_INSPECTED then break end
             end
         end
-        variants[#variants + 1] = { code = code, hits = hits }
+        variants[#variants + 1] = { code = variant.code, hits = hits }
     end
     -- Round-robin prevents one code's many completions from consuming the pool
     -- before the other variants are checked; the model ranks what gets in.
@@ -125,8 +137,7 @@ end
 
 local function init(env)
     env.translator = Component.TableTranslator(env.engine, "translator", "table_translator")
-    -- Prefix hits are useful for longer codes, but two-key correction only
-    -- accepts exact hits. Never expand these very broad prefixes.
+    -- Two-key and deletion variants accept only exact hits.
     env.translator.enable_completion = true
     env.exact_translator = Component.TableTranslator(env.engine, "translator", "table_translator")
     env.exact_translator.enable_completion = false

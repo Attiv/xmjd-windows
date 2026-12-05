@@ -35,7 +35,8 @@ CorrectionPreferences loadCorrectionPreferences(const std::filesystem::path& dat
             const auto key = line.substr(0, separator), value = line.substr(separator + 1);
             if (key == "enabled") out.enabled = parse(value, 1) != 0;
             else if (key == "single_character") out.singleCharacter = parse(value, 0) == 1;
-            else if (key == "strength") out.strength = static_cast<int>(std::min<std::uint64_t>(100, parse(value, 35)));
+            else if (key == "strength") out.strength = static_cast<int>(std::min<std::uint64_t>(100,
+                parse(value, static_cast<std::uint64_t>(CorrectionPreferences{}.strength))));
             else if (key == "lead_tenths") out.leadTenths = static_cast<int>(std::clamp<std::uint64_t>(parse(value, 14), 10, 30));
             else if (key == "learning_reset") out.learningReset = parse(value, 0);
         }

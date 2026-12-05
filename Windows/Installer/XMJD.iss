@@ -56,6 +56,7 @@ Source: "{#PackageDirectory}\*"; DestDir: "{app}"; Flags: ignoreversion recurses
 
 [Icons]
 Name: "{autoprograms}\星猫键道\星猫键道设置"; Filename: "{app}\XMJDSettings.exe"; WorkingDir: "{app}"
+Name: "{autoprograms}\星猫键道\语音输入"; Filename: "{app}\XMJDSettings.exe"; Parameters: "--voice"; WorkingDir: "{app}"
 Name: "{autoprograms}\星猫键道\卸载星猫键道"; Filename: "{uninstallexe}"
 
 [Run]
@@ -372,6 +373,10 @@ begin
       end;
     end;
   end
+  else if DirExists(InstallDirectory) or FileExists(InstallDirectory) then
+    { A normal repeat install must not unregister or remove the current version. }
+    Result := 'This version directory already exists: ' + InstallDirectory +
+      '. To restore this same-version installation, run this installer with /REPAIR.'
   else if ExistingInstallationPresent then
   begin
     { 新版直接接管旧版：COM/TSF 注册是全局单份的，register.ps1 会拒绝覆盖
@@ -388,10 +393,7 @@ begin
         Result := 'The previous XMJD registration is still present after uninstalling. ' +
           'Restart Windows, then run this installer again.';
     end;
-  end
-  else if DirExists(InstallDirectory) or FileExists(InstallDirectory) then
-    Result := 'This version directory already exists: ' + InstallDirectory +
-      '. To restore this same-version installation, run this installer with /REPAIR.';
+  end;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

@@ -1,6 +1,6 @@
 # 星猫键道 Windows 原生版
 
-星猫键道独立 Windows 版本，当前版本 **0.1.5+31**。采用原生 C++17 TSF 前端，提供 x64/x86 输入法 DLL，由一个 x64 Host 运行 librime。无需安装 Weasel，也不读取或修改 Weasel 的用户目录。
+星猫键道独立 Windows 版本，当前版本 **0.1.5+36**。采用原生 C++17 TSF 前端，提供 x64/x86 输入法 DLL，由一个 x64 Host 运行 librime。无需安装 Weasel，也不读取或修改 Weasel 的用户目录。
 
 ## 下载并安装
 
@@ -8,7 +8,7 @@
 
 公开安装包和 SHA-256 校验值见 [GitHub Releases](https://github.com/Attiv/xmjd-windows/releases)（无需登录）。
 
-1. 下载 `XMJD-0.1.5+31-windows-x64-setup.exe`。支持 Windows 11 x64；不支持 ARM64。
+1. 下载 `XMJD-0.1.5+36-windows-x64-setup.exe`。支持 Windows 11 x64；不支持 ARM64。
 2. 运行安装程序并允许管理员安装。程序自动安装并注册 x64/x86 输入法，无需安装开发工具或执行构建命令。
 3. 安装结束后会以普通用户身份打开**星猫键道设置**。如果窗口没有出现，从开始菜单打开“星猫键道 → 星猫键道设置”。
 4. 在设置里选择输入方案，点击**应用并部署**，等待词典编译完成；需要外部方案或换皮肤，见下面两节。
@@ -17,7 +17,7 @@
 
 安装程序目前没有商业代码签名证书。请从本仓库 Release 下载，并按附件中的 `SHA256SUMS.txt` 核对。Windows 可能显示未知发布者提示。
 
-程序目录：`%ProgramFiles%\XMJD\0.1.5+31`。用户数据独立保存在 `%LOCALAPPDATA%\XMJD`，包括 `SharedData`、`UserData`、`Staging`、`Backups`、`Logs`。正常运行使用普通用户权限；Host 不以管理员、受限令牌或 AppContainer 身份启动。
+程序目录：`%ProgramFiles%\XMJD\0.1.5+36`。用户数据独立保存在 `%LOCALAPPDATA%\XMJD`，包括 `SharedData`、`UserData`、`Staging`、`Backups`、`Logs`。正常运行使用普通用户权限；Host 不以管理员、受限令牌或 AppContainer 身份启动。
 
 ## 设置与方案选择
 
@@ -42,15 +42,29 @@
 
 ## 上下文纠错
 
-在星猫键道设置窗口底部点击 **上下文纠错…**，可开关功能、调节强度（0–100，默认 35）和领先倍数（1.0–3.0，默认 1.4），也可单独清除纠错学习记录。保存后从下一个词起生效，不用重新部署。
+在星猫键道设置窗口底部点击 **上下文纠错…**，可开关功能、调节强度（0–100，默认 50）和领先倍数（1.0–3.0，默认 1.4），也可单独清除纠错学习记录。升级保留已保存的强度。保存后从下一个词起生效，不用重新部署。
 
-- 仅用于兼容的键道6 方案。输入 4–6 码时，同 Mac 版的本地模型会根据光标前最多 64 字判断邻键误按或相邻两键颠倒；有充分把握才在首个合法词后加一个「〔纠错〕」候选。原候选顺序不变，不自动上屏。
+- 仅用于兼容的键道6 方案。输入 4–6 码时，同 Mac 版的本地模型根据光标前最多 64 字判断邻键误按、相邻两键颠倒或多按一个键。有效的精确匹配优先用作评分基准，学习记录可适度提高常选纠错的排名；两个结果都可信且分数接近时可同时提示。原候选顺序不变，不自动上屏。
 - 可选的「单字纠错（两码，实验性）」默认关闭。打开后，两码停顿约 250 ms 才开始判断；只考虑精确匹配的单个汉字，并采用比词组更严格的置信门槛。继续输入会取消旧提示；首选和顶屏规则不变。
 - 内置词库的单字示例：开启后，在普通编辑器输入「举头望明」，再误打 `gh` 并停顿，可选「月〔纠错〕」。
 - 英文、已标记为密码或隐私的输入框、不给前文的应用、系统搜索等打包应用和管理员应用继续使用普通候选。前文不上传、不写入日志，学习记录用于降低重复误报。
-- 内置词库可试「下雨了，你有没有」后输入 `dhef`，应提示「带伞〔纠错〕」。使用包含「丢魂丧胆」的 JD6 外部词库时，也可把强度调到 90 后测试 Mac 的 `dhsd` 示例。外部方案目录不会被改写。
+- 内置词库可试「下雨了，你有没有」后输入 `dhef`（邻键错误）或 `dhsfa`（多按末尾 `a`），应提示「带伞〔纠错〕」。使用包含「丢魂丧胆」的 JD6 外部词库时，也可把强度调到 90 后测试 Mac 的 `dhsd` 示例。外部方案目录不会被改写。
 - 若新装 Windows 缺少 [Visual C++ v14 x64 运行库](https://learn.microsoft.com/zh-cn/cpp/windows/latest-supported-vc-redist)，本地模型可能无法加载；普通输入仍可使用。
 
+
+## 语音输入（API 转写）
+
+从 0.1.5+33 起，可从 **星猫键道设置 → 语音输入…** 或开始菜单 **星猫键道 → 语音输入** 打开。
+
+1. 填写转写接口的完整 URL、模型及 API 密钥。支持 Mac 版使用的 OpenAI 兼容 multipart 和 DashScope 千问转写；默认 Bearer 鉴权，接口要求时可勾选 **使用 X-API-Key**。密钥保存在当前用户的 Windows 凭据管理器。
+2. 点击 **保存并启用** 后，把焦点放回目标应用。默认 `Ctrl+Alt+V` 开始录音，再按一次转写；也可以选 **按住说话**，松开即转写。按 `Esc` 可取消。语音窗口可最小化，关闭则停用快捷键。
+3. 原来聚焦的标准 Win32 Edit 文本框及其文本和选区都没变时才尝试自动输入；其他可访问、非密码控件或切换了焦点时，结果只复制到剪贴板。若剪贴板忙或写入状态不确定，结果留在语音窗口，可手动复制。密码或不能确认安全的输入框不录音。
+
+从 0.1.5+35 起，点快捷键旁的 **录制…** 自定义。可单按右 Ctrl，也可设置如右 Ctrl + V 的组合，左／右 Ctrl、Shift、Alt 分别识别。单修饰键在点按模式下松开才触发；用它搭配其他键或点击鼠标不会触发语音。按住说话时，单修饰键有短暂等待；中途用于其他操作会取消本次录音。升级保留原快捷键。
+
+录音时提示条的波形随音量变化。默认连续静音 **3 秒**就结束并转写；在 **静音结束（秒）** 可改为 1–30 秒。期间再次说话会重新开始计算静音时长；没检测到说话则不上传。手动结束仍可用。
+
+录音不落盘、单次最多 60 秒，只在明确触发语音时发送到配置的接口。离线识别和翻译暂未接入。
 
 ## 候选皮肤
 
@@ -71,7 +85,7 @@
 新版安装器会尝试卸载旧版本再注册新版，保留用户词库和设置。安装前建议先切到其他输入法并关闭使用星猫键道的应用；若系统界面仍加载旧 DLL，注销后重新登录。若 DLL 丢失或注册不完整，请先切换到其他输入法并退出使用它的应用，再用**同版本**安装包修复。在安装包所在目录的 PowerShell 执行：
 
 ```powershell
-& '.\XMJD-0.1.5+31-windows-x64-setup.exe' /REPAIR
+& '.\XMJD-0.1.5+36-windows-x64-setup.exe' /REPAIR
 ```
 
 修复会核对现有安装的版本、固定目录和注册所有权，从安装包恢复程序文件，再重建双架构注册，保留用户数据。路径中有链接、存在未知文件、安装属于其他版本或所有权不匹配时会拒绝修复；文件仍被占用时先注销或重启再试。修复后可以重新使用或正常卸载。手动开发安装仍使用其 `scripts/unregister.ps1` 注销。不要直接删除仍在注册中的 DLL。
@@ -94,7 +108,7 @@
 如需诊断，请在**普通** PowerShell 中执行：
 
 ```powershell
-$installDirectory = "$env:ProgramFiles\XMJD\0.1.3+4"
+$installDirectory = "$env:ProgramFiles\XMJD\0.1.5+36"
 & "$installDirectory\XMJDHost.exe" --health
 ```
 
@@ -123,14 +137,14 @@ Windows/out/release/                  EXE 安装程序、对应源码及校验�
 单架构构建使用 `-Architecture x64` 或 `x86`；完整交付必须使用默认 `all`。已有同名输出不会覆盖。校验交付支持目录或 ZIP，也可在其他平台的 PowerShell 执行：
 
 ```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Windows\scripts\build.ps1 -VerifyPackage ".\Windows\out\package\XMJD-0.1.5+31-windows-x64-x86-Release.zip"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Windows\scripts\build.ps1 -VerifyPackage ".\Windows\out\package\XMJD-0.1.5+36-windows-x64-x86-Release.zip"
 ```
 
 开发安装需要管理员的 64 位 PowerShell：
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Windows\scripts\install.ps1
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Windows\scripts\register.ps1 -InstallDirectory "$env:ProgramFiles\XMJD\0.1.3+4"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\Windows\scripts\register.ps1 -InstallDirectory "$env:ProgramFiles\XMJD\0.1.5+36"
 ```
 
 注册固定使用 HKLM 双位数 COM/TSF 视图。两种 TIP 从 HKLM Registry64 的 `Software\XMJD\HostExecutablePath` 读取 Host；完整注册还包含 `RegistrationComplete` 与带引号的登录启动项。重复完整注册不再执行；失败逆序回滚，包括失败的架构。路径所有权不匹配时拒绝修改。安装器不会启动提权 Host。
@@ -141,4 +155,4 @@ TIP 只处理 TSF 编辑会话和候选 UI，通过同一登录会话的本地�
 
 `librime.lock.json` 固定 librime **1.16.1**、core `de4700e9f6b75b109910613df907965e3cbe0567`、librime-lua `68f9c364a2d25a04c7d4794981d7c796b05ab627`、Lua **5.4.8**、OpenCC **1.1.9** 和工件/许可证哈希。Windows 原生代码按 GPLv3 分发；官方引擎含 GPL-3.0 的 octagram。Release 同时提供第三方对应源码和原始许可证，详见 `THIRD_PARTY_NOTICES.txt`。源码包脚本保留上游构建文件和准确提交来源。
 
-设置伴侣、语音/AI、词库同步、自动更新、ARM64 尚未实现。当前交付目标是可安装的独立输入法和可追踪的 Windows 构建证据。`Windows/VERSION` 是 Windows 的唯一版本输入；Apple 平台不包含在此独立仓库中。
+语音目前仅支持 API 转写；离线语音、翻译、词库同步、自动更新、ARM64 尚未实现。`Windows/VERSION` 是 Windows 的唯一版本输入；Apple 平台不包含在此独立仓库中。

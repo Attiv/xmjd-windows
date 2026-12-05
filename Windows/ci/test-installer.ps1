@@ -93,6 +93,9 @@ foreach ($architecture in @('x64', 'x86')) {
 }
 $repeat = Start-Process -FilePath $resolvedInstaller -ArgumentList ('/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /SP- /LOG="' + (Join-Path $logRoot 'repeat-install.log') + '"') -Wait -PassThru
 if ($repeat.ExitCode -eq 0) { throw 'Installer unexpectedly accepted an existing version directory.' }
+if (-not (Select-String -LiteralPath (Join-Path $logRoot 'repeat-install.log') -SimpleMatch 'This version directory already exists:' -Quiet)) {
+    throw 'Repeat install must stop at the same-version check before uninstalling anything.'
+}
 Assert-Registration $true
 $installedManifest = Get-Content -LiteralPath (Join-Path $installRoot 'manifest.json') -Raw | ConvertFrom-Json
 Assert-InstalledPayload

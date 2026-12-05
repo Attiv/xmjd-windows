@@ -295,9 +295,29 @@ errors:   unavailable, busy, stale, unsupportedVersion, invalidRequest, engineFa
 
 ### M4 Delivery Safety
 
+The API voice feature lives in `Native/Voice` (x64 only) and runs in a separate
+`XMJDSettings --voice` process. It uses a Credential Manager-backed profile,
+registers a configurable Windows shortcut, and records 16 kHz mono PCM WAV
+in memory. It implements the Mac-compatible multipart and DashScope API
+contracts with cancellable WinHTTP requests. Only a verified, unchanged
+standard Win32 Edit control can be modified automatically; other eligible
+targets get the transcript via clipboard or the result field. There is no
+unverified write or simulated paste, and no auto-retry after a possible write.
+The capture worker uses a 3 s default silence endpoint (configurable from
+1–30 s), skips upload when it never detects speech, and feeds a smoothed
+level meter that stays still when Windows animations are disabled.
+Loopback and window-resource tests do not open a microphone or call an
+external service. Real-device recording and cross-app behavior still need
+desktop acceptance. Offline speech and translation are separate follow-ups.
+
 - Use Windows audio capture, appropriate hotkey APIs, Credential Manager/DPAPI
   and UI Automation. Prefer `RegisterHotKey` for supported combinations; add a
   targeted modifier gesture implementation only when parity actually needs it.
+- The shortcut recorder keeps the left/right identity of physical modifiers.
+  Side-specific and modifier-only gestures run on a dedicated input-hook
+  thread in the voice companion. Standalone modifiers are never swallowed:
+  tap gestures fire on release, while a hold is cancelled if the modifier
+  becomes part of another keyboard or mouse shortcut.
 - Match AI/STT request formats and profile semantics from the cited Swift
   protocols with request fixtures. No API keys in plain settings, scheme files,
   TIP IPC, logs or diagnostics. Ordinary input never triggers network requests.

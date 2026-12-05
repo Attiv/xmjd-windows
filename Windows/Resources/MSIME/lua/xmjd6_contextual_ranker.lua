@@ -7,10 +7,11 @@ local IGNORES_TO_SUPPRESS = 3
 -- Each past pick lowers the required score margin, up to MAX_PICK_BONUS picks.
 local MARGIN_PER_PICK = 0.6
 local MAX_PICK_BONUS = 3
+local CLOSE_SECOND = 1.5
 
 -- Scores are natural-log probabilities, so a lead of log(1.4) means "1.4x as likely".
 local function thresholds(context)
-    local strength = tonumber(context:get_property("xmjd6_msime_strength")) or 35
+    local strength = tonumber(context:get_property("xmjd6_msime_strength")) or 50
     strength = math.max(0, math.min(100, strength)) / 100
     -- The lead over the runner-up is its own setting, in tenths (14 = 1.4x).
     local lead = tonumber(context:get_property("xmjd6_msime_lead")) or 14
@@ -135,12 +136,15 @@ local function learn_feedback(env, context)
     local shown = env.shown
     env.shown = nil
     if not shown or shown.code ~= context.input then return end
-    local picks, ignores = read_feedback(env, shown.code, shown.text)
     local chosen = context:get_selected_candidate()
-    if chosen and chosen.type == CORRECTION_TYPE and chosen.text == shown.text then
-        write_feedback(env, shown.code, shown.text, picks + 1, 0)
-    else
-        write_feedback(env, shown.code, shown.text, picks, ignores + 1)
+    local chosen_text = chosen and chosen.type == CORRECTION_TYPE and chosen.text or nil
+    for _, text in ipairs(shown) do
+        local picks, ignores = read_feedback(env, shown.code, text)
+        if text == chosen_text then
+            write_feedback(env, shown.code, text, picks + 1, 0)
+        else
+            write_feedback(env, shown.code, text, picks, ignores + 1)
+        end
     end
 end
 
@@ -164,18 +168,18 @@ local function apply_reset(env, context)
     env.tick = 0
 end
 
-local function candidate_score(env, code, contexts, candidate)
+local function preference_count(env, code, contexts, text)
     if #contexts == 0 then return 0 end
     local score = 0
     if not env.db then
         for _, item in ipairs(contexts) do
-            score = score + (env.memory[preference_key(code, item[1], candidate.text)] or 0) * item[2]
+            score = score + (env.memory[preference_key(code, item[1], text)] or 0) * item[2]
         end
         return score
     end
     for _, item in ipairs(contexts) do
         local ok, value = pcall(function()
-            return env.db:fetch(preference_key(code, item[1], candidate.text))
+            return env.db:fetch(preference_key(code, item[1], text))
         end)
         if ok then score = score + (tonumber(value) or 0) * item[2] end
     end
@@ -275,62 +279,81 @@ local function filter(input, env)
     for candidate in input:iter() do batch[#batch + 1] = candidate end
 
     -- Keep every ordinary candidate in the scheme's order. The neural model
-    -- proposes a single correction; it never reshuffles legal words or aux codes.
+    -- adds corrections; it never reshuffles legal words or aux codes.
     local ordered = batch
 
     -- Corrections are generated here, after the user's normal completion and
     -- simplification filters, so those filters cannot silently truncate the pool.
-    local visible, first_legal, baseline = {}, nil, nil
+    local visible, first_legal, baseline, baseline_exact = {}, nil, nil, nil
     for position, candidate in ipairs(ordered) do
         visible[candidate.text] = true
         if (not short or legal[candidate.text]) and (candidate.type == "table"
             or (candidate.type == "completion" and not short) or candidate.type == "user_table") then
             first_legal = first_legal or position
             local score = neural[candidate.text]
-            if score then baseline = math.max(baseline or score, score) end
+            if score then
+                baseline = math.max(baseline or score, score)
+                -- Predictions for untyped keys should not outbid exact words.
+                if candidate.type ~= "completion" then
+                    baseline_exact = math.max(baseline_exact or score, score)
+                end
+            end
         end
     end
+    baseline = baseline_exact or baseline
     -- No length veto: four keys spell 2-char full codes and 4-char idioms alike
     -- (dhsd is 丢魂丧胆, a slip for 带伞). The sentence decides via score and gain.
     local eligible = {}
     for _, candidate in ipairs(alternatives) do
         if not visible[candidate.text] then
+            local count = preference_count(env, code, contexts, candidate.text)
+            candidate.preference = math.max(0, count)
+            -- Keep the Windows two-key mode's model confidence floor: its
+            -- history may break ties, but may not turn a weak guess into a hit.
+            local bonus = short and 0 or math.min(1.05, 0.35 * math.log(1 + candidate.preference))
+            candidate.rank = candidate.score + bonus
             eligible[#eligible + 1] = candidate
         end
     end
     table.sort(eligible, function(left, right)
-        if left.score ~= right.score then return left.score > right.score end
-        local a = candidate_score(env, code, contexts, left)
-        local b = candidate_score(env, code, contexts, right)
-        if a ~= b then return a > b end
+        if left.rank ~= right.rank then return left.rank > right.rank end
+        if short and left.preference ~= right.preference then return left.preference > right.preference end
         return left.text < right.text
     end)
-    local suggestion
+    local suggestions = {}
     local best, runner_up = eligible[1], eligible[2]
     if best and first_legal and (not short or first_legal == 1)
         and neural[ordered[first_legal].text] and baseline then
         local margin, separation, min_gain = thresholds(context)
-        -- Only the top correction is judged: if it was ignored repeatedly, stay quiet
-        -- for this code rather than offering the next guess.
-        local picks, ignores = read_feedback(env, code, best.text)
-        margin = math.max(0, margin - MARGIN_PER_PICK * math.min(picks, MAX_PICK_BONUS))
         if short then
-            -- The experimental mode keeps a hard confidence floor, even if
-            -- frequent picks lowered the normal threshold through learning.
-            margin = math.max(margin, 4.6)
             separation = math.max(separation, math.log(2))
             min_gain = math.max(min_gain, 1.5)
         end
-        if ignores < IGNORES_TO_SUPPRESS and best.score >= baseline + margin and best.gain >= min_gain
-            and (not runner_up or best.score - runner_up.score >= separation) then
-            suggestion = Candidate(CORRECTION_TYPE, segment.start, segment._end,
-                best.text, "〔纠错〕")
-            env.shown = { code = code, text = best.text }
+        local function passes(candidate)
+            local picks, ignores = read_feedback(env, code, candidate.text)
+            local own_margin = math.max(short and 4.6 or 0,
+                margin - MARGIN_PER_PICK * math.min(picks, MAX_PICK_BONUS))
+            return ignores < IGNORES_TO_SUPPRESS and candidate.rank >= baseline + own_margin
+                and candidate.gain >= min_gain
+        end
+        if passes(best) then
+            local lead = runner_up and (best.rank - runner_up.rank)
+            local close_second = not short and runner_up and lead <= CLOSE_SECOND and passes(runner_up)
+            if close_second or not runner_up or lead >= separation then
+                suggestions[1] = best.text
+                if close_second then suggestions[2] = runner_up.text end
+                suggestions.code = code
+                env.shown = suggestions
+            end
         end
     end
     for position, candidate in ipairs(ordered) do
         yield(candidate)
-        if suggestion and position == first_legal then yield(suggestion) end
+        if position == first_legal then
+            for _, text in ipairs(suggestions) do
+                yield(Candidate(CORRECTION_TYPE, segment.start, segment._end, text, "〔纠错〕"))
+            end
+        end
     end
 end
 

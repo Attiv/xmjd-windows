@@ -130,6 +130,18 @@ std::string format(float v) {
     const auto out = std::to_chars(buf, buf + sizeof(buf), v, std::chars_format::general);
     return out.ec == std::errc{} ? std::string(buf, out.ptr) : std::string{};
 }
+
+bool validVariant(std::string_view typed, std::string_view variant, bool legal) {
+    if (legal) return variant == typed;
+    if (variant.size() == typed.size()) return validCode(variant);
+    if (typed.size() < 4 || variant.size() + 1 != typed.size()) return false;
+    // The shorter code must be obtainable by dropping exactly one typed key.
+    // A four-key spelling may therefore carry a three-key correction without
+    // turning three-key input into a new kind of correction request.
+    const auto [typedMismatch, variantMismatch] = std::mismatch(
+        typed.begin(), typed.end(), variant.begin(), variant.end());
+    return std::equal(typedMismatch + 1, typed.end(), variantMismatch, variant.end());
+}
 } // namespace
 
 bool validCode(std::string_view code) noexcept {
@@ -254,8 +266,8 @@ struct Worker::Impl {
         for (std::size_t i = 1; i < lines.size(); ++i) {
             const auto fields = split(lines[i], '\t');
             if (fields.size() != 3 || (fields[0] != "L" && fields[0] != "C") ||
-                (i == 1 && fields[0] != "L") || fields[2].size() != head[2].size() ||
-                !validCode(fields[2])) return {};
+                (i == 1 && fields[0] != "L") ||
+                !validVariant(head[2], fields[2], fields[0] == "L")) return {};
             auto codes = scalars(fields[1]);
             if (head[2].size() == 2 && codes.size() != 1) return {};
             std::vector<int32_t> body;

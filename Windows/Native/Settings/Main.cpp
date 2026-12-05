@@ -31,6 +31,7 @@
 #include "Version.h"
 #include "resource.h"
 #include "StylePreview.h"
+#include "VoiceDialog.h"
 #include "../Common/CandidateStyle.h"
 #include "../Common/CorrectionPreferences.h"
 #include "../Common/Pipe.h"
@@ -1313,18 +1314,18 @@ void openPath(const std::filesystem::path& path) {
 // 把当前对话框截成 PNG。自检用：布局是否错位、预览是否画得出来，看一眼就知道。
 bool pngEncoderClsid(CLSID& clsid);
 
-void captureSelfTest(HWND dialog) {
+bool captureSelfTest(HWND dialog, const std::filesystem::path& path, bool directPrint = false) {
     RECT bounds{};
-    if (!GetWindowRect(dialog, &bounds)) return;
+    if (!GetWindowRect(dialog, &bounds)) return false;
     const int width = bounds.right - bounds.left;
     const int height = bounds.bottom - bounds.top;
-    if (width <= 0 || height <= 0) return;
+    if (width <= 0 || height <= 0) return false;
     HDC screen = GetDC(nullptr);
-    if (!screen) return;
+    if (!screen) return false;
     HDC memory = CreateCompatibleDC(screen);
     if (!memory) {
         ReleaseDC(nullptr, screen);
-        return;
+        return false;
     }
     BITMAPINFO info{};
     info.bmiHeader.biSize = sizeof(info.bmiHeader);
@@ -1338,10 +1339,12 @@ void captureSelfTest(HWND dialog) {
     if (!bitmap || !bits) {
         DeleteDC(memory);
         ReleaseDC(nullptr, screen);
-        return;
+        return false;
     }
     HGDIOBJ previous = SelectObject(memory, bitmap);
-    PrintWindow(dialog, memory, PW_RENDERFULLCONTENT);
+    if (directPrint) SendMessageW(dialog, WM_PRINT, reinterpret_cast<WPARAM>(memory),
+                                  PRF_NONCLIENT | PRF_CLIENT | PRF_ERASEBKGND | PRF_CHILDREN);
+    const bool rendered = directPrint || PrintWindow(dialog, memory, PW_RENDERFULLCONTENT) != FALSE;
     // 自绘的预览框不会被 PrintWindow 画出来（静态控件是空的），按控件位置补画。
     if (HWND preview = GetDlgItem(dialog, IDC_STYLE_PREVIEW)) {
         RECT place{};
@@ -1359,14 +1362,14 @@ void captureSelfTest(HWND dialog) {
     for (int index = 0; index < width * height; ++index) pixels[index] |= 0xFF000000u;
     Gdiplus::GdiplusStartupInput input;
     ULONG_PTR token = 0;
-    if (Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok) {
+    bool saved = false;
+    if (rendered && Gdiplus::GdiplusStartup(&token, &input, nullptr) == Gdiplus::Ok) {
         CLSID png{};
         if (pngEncoderClsid(png)) {
             Gdiplus::Bitmap surface(width, height, width * 4, PixelFormat32bppPARGB, static_cast<BYTE*>(bits));
-            const auto path = g_dataRoot / L"Logs" / L"ui-selftest.png";
             std::error_code ec;
-            std::filesystem::create_directories(path.parent_path(), ec);
-            surface.Save(path.c_str(), &png, nullptr);
+            if (!path.parent_path().empty()) std::filesystem::create_directories(path.parent_path(), ec);
+            if (!ec) saved = surface.Save(path.c_str(), &png, nullptr) == Gdiplus::Ok;
         }
         Gdiplus::GdiplusShutdown(token);
     }
@@ -1374,6 +1377,7 @@ void captureSelfTest(HWND dialog) {
     DeleteObject(bitmap);
     DeleteDC(memory);
     ReleaseDC(nullptr, screen);
+    return saved;
 }
 
 // MARK: - 外观
@@ -1679,7 +1683,7 @@ INT_PTR CALLBACK settingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
                                  IDC_STYLE_ITEM_RADIUS, IDC_COLOR_BG, IDC_COLOR_TEXT, IDC_COLOR_SELECTED_TEXT,
                                  IDC_COLOR_SECONDARY, IDC_COLOR_HIGHLIGHT_START, IDC_COLOR_HIGHLIGHT_END,
                                  IDC_COLOR_BG_END, IDC_COLOR_ACCENT, IDC_COLOR_ACCENT_LABEL,
-                                 IDC_COLOR_HIGHLIGHT_START_LABEL, IDC_CORRECTION_SETTINGS}) {
+                                 IDC_COLOR_HIGHLIGHT_START_LABEL, IDC_CORRECTION_SETTINGS, IDC_OPEN_VOICE}) {
                 if (!GetDlgItem(dialog, id)) {
                     EndDialog(dialog, 0);
                     return TRUE;
@@ -1756,13 +1760,23 @@ INT_PTR CALLBACK settingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
     case WM_TIMER:
         if (g_selfTest && wParam == 1) {
             KillTimer(dialog, 1);
-            captureSelfTest(dialog);
+            captureSelfTest(dialog, g_dataRoot / L"Logs" / L"ui-selftest.png");
             EndDialog(dialog, 1);
             return TRUE;
         }
         return FALSE;
     case WM_COMMAND:
         switch (LOWORD(wParam)) {
+        case IDC_OPEN_VOICE:
+            if (isElevated()) {
+                showError(L"请从普通用户的星猫键道设置打开语音。");
+            } else {
+                const auto path = g_installDirectory / L"XMJDSettings.exe";
+                if (reinterpret_cast<INT_PTR>(ShellExecuteW(dialog, L"open", path.c_str(), L"--voice",
+                        g_installDirectory.c_str(), SW_SHOWNORMAL)) <= 32)
+                    showError(L"无法打开语音窗口。");
+            }
+            return TRUE;
         case IDC_CORRECTION_SETTINGS:
             DialogBoxParamW(reinterpret_cast<HINSTANCE>(GetWindowLongPtrW(dialog, GWLP_HINSTANCE)),
                             MAKEINTRESOURCEW(IDD_CORRECTION), dialog, correctionProc, 0);
@@ -1959,7 +1973,19 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 1;
     int result = -1;
-    if (argc >= 2 && _wcsicmp(argv[1], L"--check") == 0) {
+    if (argc >= 2 && _wcsicmp(argv[1], L"--voice") == 0) {
+        result = isElevated() ? 1 : runVoiceDialog(instance, false);
+    } else if (argc >= 2 && _wcsicmp(argv[1], L"--self-test-voice-ui") == 0) {
+        if (argc >= 3) {
+            const std::filesystem::path path(argv[2]);
+            const std::filesystem::path bubblePath = argc >= 4 ? argv[3] : L"";
+            result = runVoiceDialog(instance, true, [&](HWND hwnd) {
+                if (GetDlgItem(hwnd, IDC_VOICE_BUBBLE))
+                    return bubblePath.empty() || captureSelfTest(hwnd, bubblePath, true);
+                return captureSelfTest(hwnd, path, true);
+            });
+        } else result = runVoiceDialog(instance, true);
+    } else if (argc >= 2 && _wcsicmp(argv[1], L"--check") == 0) {
         result = runCheck();
     } else if (argc >= 3 && _wcsicmp(argv[1], L"--select") == 0) {
         result = runSelect(xmjd::win::narrow(argv[2]));

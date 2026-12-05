@@ -354,18 +354,40 @@ if(XMJD_ARCH STREQUAL "x64")
   message(STATUS "Dependency content verified; Host must still pass find_module(lua) at runtime")
   configure_file(cmake/HostVersion.rc.in "${XMJD_GENERATED_DIR}/HostVersion.rc" @ONLY)
   configure_file(cmake/SettingsVersion.rc.in "${XMJD_GENERATED_DIR}/SettingsVersion.rc" @ONLY)
+  # Voice runs in the companion process, never in the TIP or librime host.
+  add_library(xmjd_voice STATIC
+    Native/Voice/VoiceCapture.cpp
+    Native/Voice/VoiceHttp.cpp
+    Native/Voice/VoiceProfile.cpp
+    Native/Voice/VoiceShortcut.cpp
+    Native/Voice/VoiceShortcutHook.cpp
+    Native/Voice/VoiceTarget.cpp
+    Native/Voice/VoiceTranscription.cpp)
+  target_include_directories(xmjd_voice PUBLIC "${XMJD_ROOT}/Native/Voice")
+  target_link_libraries(xmjd_voice PRIVATE xmjd_protocol winmm winhttp crypt32 runtimeobject ole32 oleaut32 advapi32)
+  if(BUILD_TESTING)
+    add_executable(VoiceTranscriptionTests Tests/VoiceTranscriptionTests.cpp)
+    target_link_libraries(VoiceTranscriptionTests PRIVATE xmjd_voice ws2_32)
+    add_test(NAME VoiceTranscriptionTests COMMAND VoiceTranscriptionTests)
+    set_tests_properties(VoiceTranscriptionTests PROPERTIES TIMEOUT 25)
+  endif()
   add_executable(XMJDSettings WIN32
     Native/Settings/Main.cpp
     Native/Settings/StylePreview.cpp
+    Native/Settings/VoiceDialog.cpp
     Native/Settings/Settings.rc
     "${XMJD_GENERATED_DIR}/SettingsVersion.rc")
   target_include_directories(XMJDSettings PRIVATE
     "${XMJD_GENERATED_DIR}" "${XMJD_ROOT}/Native/Settings")
-  target_link_libraries(XMJDSettings PRIVATE xmjd_windows_common comctl32 user32 shell32 ole32 gdiplus)
+  target_link_libraries(XMJDSettings PRIVATE xmjd_windows_common xmjd_voice comctl32 user32 shell32 ole32 gdiplus)
   set_target_properties(XMJDSettings PROPERTIES
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}"
     VS_DPI_AWARE "PerMonitor")
   install(TARGETS XMJDSettings RUNTIME DESTINATION .)
+  if(BUILD_TESTING)
+    add_test(NAME VoiceSettingsUiTests COMMAND XMJDSettings --self-test-voice-ui)
+    set_tests_properties(VoiceSettingsUiTests PROPERTIES TIMEOUT 20)
+  endif()
   include(cmake/PrepareMsime.cmake)
   set(XMJD_MSIME_ASSETS "${XMJD_ROOT}/Resources/MSIME")
   file(SHA256 "${XMJD_MSIME_ASSETS}/model.ort" _msime_model_hash)
@@ -404,6 +426,12 @@ if(XMJD_ARCH STREQUAL "x64")
             "${XMJD_RIME_ROOT}/version-info.txt" "$<TARGET_FILE_DIR:XMJDHost>"
     VERBATIM)
   if(BUILD_TESTING)
+    add_executable(CorrectionLuaTests Tests/CorrectionLuaTests.cpp)
+    target_link_libraries(CorrectionLuaTests PRIVATE xmjd_msime)
+    add_dependencies(CorrectionLuaTests XMJDHost)
+    add_test(NAME CorrectionLuaTests COMMAND CorrectionLuaTests "$<TARGET_FILE_DIR:XMJDHost>"
+      "${XMJD_ROOT}/Tests/CorrectionFixtures.lua")
+    set_tests_properties(CorrectionLuaTests PROPERTIES TIMEOUT 30 LABELS "integration;librime")
     add_executable(RimeRuntimeTests
       Tests/RimeRuntimeTests.cpp
       Native/Host/RimeRuntime.cpp)
