@@ -364,6 +364,9 @@ if(XMJD_ARCH STREQUAL "x64")
     Native/Voice/VoiceTarget.cpp
     Native/Voice/VoiceTranscription.cpp)
   target_include_directories(xmjd_voice PUBLIC "${XMJD_ROOT}/Native/Voice")
+  # C++/WinRT uses standard coroutines in C++20; newer MSVC rejects its
+  # C++17 experimental-coroutine fallback. The TIP and protocol stay C++17.
+  target_compile_features(xmjd_voice PRIVATE cxx_std_20)
   target_link_libraries(xmjd_voice PRIVATE xmjd_protocol winmm winhttp crypt32 runtimeobject ole32 oleaut32 advapi32)
   if(BUILD_TESTING)
     add_executable(VoiceTranscriptionTests Tests/VoiceTranscriptionTests.cpp)
