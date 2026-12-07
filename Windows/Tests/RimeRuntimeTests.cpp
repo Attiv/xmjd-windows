@@ -76,6 +76,34 @@ private:
     std::filesystem::path path_;
 };
 
+class ExternalCompilerProcess {
+public:
+    ExternalCompilerProcess(const std::filesystem::path& host, const std::filesystem::path& job) {
+        const auto executable = xmjd::win::modulePath();
+        std::wstring command = L"\"" + executable.wstring() + L"\" --compile-external-fixture \"" +
+            host.wstring() + L"\" \"" + job.wstring() + L"\"";
+        STARTUPINFOW startup{sizeof(startup)};
+        PROCESS_INFORMATION process{};
+        require(CreateProcessW(executable.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                               nullptr, nullptr, &startup, &process) != FALSE,
+                "不能启动独立的 Rime 编译测试进程");
+        process_ = process.hProcess;
+        CloseHandle(process.hThread);
+    }
+    ~ExternalCompilerProcess() {
+        if (WaitForSingleObject(process_, 0) == WAIT_TIMEOUT) {
+            TerminateProcess(process_, 1);
+            WaitForSingleObject(process_, 5000);
+        }
+        CloseHandle(process_);
+    }
+    ExternalCompilerProcess(const ExternalCompilerProcess&) = delete;
+    ExternalCompilerProcess& operator=(const ExternalCompilerProcess&) = delete;
+    HANDLE get() const { return process_; }
+private:
+    HANDLE process_ = nullptr;
+};
+
 void testSettingsSchemaWrite() {
     TemporaryDirectory temporary;
     const auto settings = temporary.path() / L"settings.ini";
@@ -286,7 +314,7 @@ void testSingleCharacterCorrection(RimeRuntime& runtime, const std::filesystem::
 
 void testExternalSource(const std::filesystem::path& hostDirectory) {
     const TemporaryDirectory temporary;
-    const auto source = temporary.path() / L"selected scheme";
+    const auto source = temporary.path() / L"顶功608，兼容回归";
     const auto root = temporary.path() / L"app data";
     const auto write = [](const std::filesystem::path& path, std::string_view contents) {
         std::filesystem::create_directories(path.parent_path());
@@ -326,11 +354,8 @@ void testExternalSource(const std::filesystem::path& hostDirectory) {
     const auto timestamp = std::filesystem::last_write_time(source / "installation.yaml");
 
     const DataLock lock(root);
-    RimeRuntime runtime(hostDirectory, root);
     int error = 0;
-    const bool initialized = runtime.initialize(false, error);
-    require(initialized, "外部 Rime 源首次部署失败：" + std::to_string(error));
-    const auto verify = [&](bool toggle, std::string_view luaResult) {
+    const auto verify = [&](RimeRuntime& runtime, bool toggle, std::string_view luaResult) {
         const auto session = runtime.createSession();
         require(session != 0 && !runtime.snapshot(session).asciiMode, "外部会话未初始化为中文");
         require(runtime.processKey(session, 0xffc5, 0) &&
@@ -344,7 +369,11 @@ void testExternalSource(const std::filesystem::path& hostDirectory) {
                 "外部 default.custom.yaml 的 Shift 覆盖未生效；" + describe(shifted));
         runtime.destroySession(session);
     };
-    verify(true, "selected-lua:selected-data");
+    {
+        RimeRuntime runtime(hostDirectory, root);
+        require(runtime.initialize(false, error), "外部 Rime 源首次部署失败：" + std::to_string(error));
+        verify(runtime, true, "selected-lua:selected-data");
+    }
 
     // Delete a source file and change a Lua dependency without modifying either
     // the built-in user profile or this source's base default.yaml.
@@ -353,9 +382,50 @@ void testExternalSource(const std::filesystem::path& hostDirectory) {
     write(source / "opencc/probe.dat", "new-data");
     write(source / "lua/probe/label.lua",
           "assert(not pcall(require, 'probe.removed')); return 'updated-lua'\n");
-    const bool redeployed = runtime.redeploy(error);
-    require(redeployed, "外部 Rime 源重新部署失败：" + std::to_string(error));
-    verify(false, "updated-lua:new-data");
+    RimeRuntime runtime(hostDirectory, root);
+    require(runtime.initialize(false, error), "已部署的外部方案不能直接启动：" + std::to_string(error));
+    verify(runtime, true, "selected-lua:selected-data");
+    const auto oldSession = runtime.createSession();
+    require(oldSession != 0, "重新部署前无法创建输入会话");
+    const auto profiles = root / L"UserData" / L"ExternalRime";
+    const auto profile = std::filesystem::directory_iterator(profiles)->path() / L"Rime";
+    write(profile / L"typing_stats.txt", "keep local state\n");
+    RimeRuntime::ExternalCompileJob job;
+    require(runtime.prepareExternalCompile(job, error) && !job.directory.empty(), "无法准备独立编译任务");
+    const ExternalCompilerProcess compiler(hostDirectory, job.directory);
+    const auto deadline = GetTickCount64() + 15000;
+    while (!std::filesystem::exists(job.directory / L"compiler-waiting")) {
+        require(GetTickCount64() < deadline && WaitForSingleObject(compiler.get(), 0) == WAIT_TIMEOUT,
+                "编译测试进程未启动");
+        Sleep(10);
+    }
+    require(runtime.processKey(oldSession, 0xffc5, 0) &&
+            runtime.snapshot(oldSession).commitText == "selected-lua:selected-data",
+            "后台编译任务进行中，原会话不能提交");
+    write(job.directory / L"compiler-release", "go\n");
+    const auto compileDeadline = GetTickCount64() + 60000;
+    DWORD state = WAIT_TIMEOUT;
+    do {
+        require(runtime.processKey(oldSession, 'a', 0) && runtime.processKey(oldSession, ' ', 0) &&
+                runtime.snapshot(oldSession).commitText == "外", "编译期间原会话无法持续提交中文");
+        state = WaitForSingleObject(compiler.get(), 10);
+    } while (state == WAIT_TIMEOUT && GetTickCount64() < compileDeadline);
+    require(state == WAIT_OBJECT_0, "独立编译超时");
+    DWORD compilerCode = 0;
+    require(GetExitCodeProcess(compiler.get(), &compilerCode) && compilerCode == 0,
+            "独立编译失败，错误码：" + std::to_string(compilerCode));
+    require(runtime.processKey(oldSession, 'a', 0) && runtime.processKey(oldSession, ' ', 0) &&
+            runtime.snapshot(oldSession).commitText == "外", "独立编译结果破坏了原会话的中文上屏");
+    bool resetSessions = true;
+    write(root / L"settings.ini", "schema=xmjd6\nscheme_source=" + source.u8string() + "\n");
+    require(!runtime.activateExternalCompile(job, resetSessions, error) && !resetSessions,
+            "编译结果过期时不应终止旧会话");
+    write(root / L"settings.ini", "schema=external_probe\nscheme_source=" + source.u8string() + "\n");
+    require(runtime.activateExternalCompile(job, resetSessions, error) && resetSessions,
+            "切换到预编译外部方案失败：" + std::to_string(error));
+    require(!runtime.processKey(oldSession, 'a', 0), "部署后旧会话仍然有效");
+    verify(runtime, false, "updated-lua:new-data");
+    require(std::filesystem::is_regular_file(profile / L"typing_stats.txt"), "切换方案遗失了本机运行数据");
     require(std::filesystem::last_write_time(source / "installation.yaml") == timestamp &&
             !std::filesystem::exists(source / "user.yaml"), "部署写入了外部方案原目录");
     require(!std::filesystem::exists(root / "SharedData/Rime"), "外部模式发布了内置资源");
@@ -363,7 +433,19 @@ void testExternalSource(const std::filesystem::path& hostDirectory) {
     write(root / "settings.ini", "schema=external_probe\nscheme_source=" + (source / "missing").u8string() + "\n");
     require(!runtime.redeploy(error) && error == 11 &&
             !std::filesystem::exists(root / "SharedData/Rime"), "无效外部目录悄悄回退到内置方案");
-    std::cout << "External source: custom Shift, Lua and its data, stale-file removal, and no built-in fallback passed." << std::endl;
+    write(root / "settings.ini", "schema=external_probe\nscheme_source=" + source.u8string() + "\n");
+    require(runtime.redeploy(error), "恢复之前的目录后，原 Host 无法重新部署：" + std::to_string(error));
+    verify(runtime, false, "updated-lua:new-data");
+    write(root / "settings.ini", "schema=xmjd6\nscheme_source=\n");
+    require(runtime.redeploy(error), "原 Host 无法换回内置来源：" + std::to_string(error));
+    const auto bundled = runtime.createSession();
+    require(bundled && runtime.processKey(bundled, 'k', 0) && runtime.processKey(bundled, 'a', 0) &&
+            runtime.processKey(bundled, ' ', 0) && runtime.snapshot(bundled).commitText == "可以",
+            "换回内置来源后，ka 无法在新会话提交“可以”");
+    write(root / "settings.ini", "schema=external_probe\nscheme_source=" + source.u8string() + "\n");
+    require(runtime.redeploy(error), "原 Host 无法从内置切回外部来源：" + std::to_string(error));
+    verify(runtime, false, "updated-lua:new-data");
+    std::cout << "External source: Unicode path, warm startup, in-place reload, and recovery all passed." << std::endl;
 }
 
 void testRuntime(const std::filesystem::path& hostDirectory, const std::filesystem::path& root,
@@ -542,6 +624,21 @@ void testRuntime(const std::filesystem::path& hostDirectory, const std::filesyst
 int wmain(int argc, wchar_t** argv) {
     SetConsoleOutputCP(CP_UTF8);
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    if (argc == 4 && std::wstring_view(argv[1]) == L"--compile-external-fixture") {
+        const std::filesystem::path job(argv[3]);
+        {
+            std::ofstream waiting(job / L"compiler-waiting");
+            if (!waiting) return 90;
+        }
+        const auto deadline = GetTickCount64() + 15000;
+        while (!std::filesystem::exists(job / L"compiler-release")) {
+            if (GetTickCount64() >= deadline) return 91;
+            Sleep(10);
+        }
+        RimeRuntime compiler(argv[2], job);
+        int error = 0;
+        return compiler.compileExternal(error) ? 0 : (error ? error : 92);
+    }
     if (argc == 2 && _wcsicmp(argv[1], L"--settings-schema") == 0) {
         try {
             testSettingsSchemaWrite();

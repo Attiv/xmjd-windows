@@ -5,6 +5,7 @@
 
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -42,6 +43,9 @@ const char* operationName(xmjd::Operation operation) noexcept {
     switch (operation) {
     case xmjd::Operation::CreateSession: return "create-session";
     case xmjd::Operation::ProcessKey: return "process-key";
+    case xmjd::Operation::DestroySession: return "destroy-session";
+    case xmjd::Operation::RefreshCandidates: return "refresh-candidates";
+    case xmjd::Operation::Health: return "health";
     default: return "other";
     }
 }
@@ -276,14 +280,38 @@ struct ServerState {
     HANDLE workersDoneEvent = nullptr;
     HANDLE firstPipe = INVALID_HANDLE_VALUE;
     std::atomic<std::size_t> workerCount{0};
-    std::mutex engineGate;
+    std::timed_mutex engineGate;
+    std::mutex deploymentGate;
     std::mutex pipesMutex;
+    std::mutex logMutex;
     std::atomic<std::uint64_t> deploymentEpoch{0};
     std::array<HANDLE, kMaxConnections> activePipes{};
-    xmjd::Engine& engine;
-    std::function<bool(int&)> deploy;
+    xmjd::win::RimeRuntime& engine;
+    std::filesystem::path executable;
+    std::filesystem::path deploymentLog;
 
-    explicit ServerState(xmjd::Engine& value) : engine(value) { activePipes.fill(INVALID_HANDLE_VALUE); }
+    ServerState(xmjd::win::RimeRuntime& value, std::filesystem::path host, const std::filesystem::path& root)
+        : engine(value), executable(std::move(host)), deploymentLog(root / L"Logs" / L"host-deploy.log") {
+        activePipes.fill(INVALID_HANDLE_VALUE);
+    }
+
+    void logStage(const char* stage, ULONGLONG elapsed = 0, int code = 0) noexcept {
+        try {
+            std::lock_guard<std::mutex> lock(logMutex);
+            std::error_code ec;
+            if (std::filesystem::file_size(deploymentLog, ec) > 256 * 1024 && !ec) {
+                std::filesystem::remove(deploymentLog, ec);
+            }
+            SYSTEMTIME time{};
+            GetLocalTime(&time);
+            char line[200]{};
+            std::snprintf(line, sizeof(line), "%04u-%02u-%02u %02u:%02u:%02u %s elapsed_ms=%llu code=%d\n",
+                          unsigned(time.wYear), unsigned(time.wMonth), unsigned(time.wDay), unsigned(time.wHour),
+                          unsigned(time.wMinute), unsigned(time.wSecond), stage, elapsed, code);
+            std::ofstream stream(deploymentLog, std::ios::binary | std::ios::app);
+            stream << line;
+        } catch (...) { /* Diagnostics cannot break input. */ }
+    }
 
     void setPipe(std::size_t index, HANDLE pipe) {
         std::lock_guard<std::mutex> lock(pipesMutex);
@@ -310,6 +338,67 @@ struct ServerState {
         }
     }
 };
+
+int runExternalCompiler(const ServerState& state, const std::filesystem::path& directory) {
+    std::wstring command = L"\"" + state.executable.wstring() + L"\" --compile-external " + directory.filename().wstring();
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION info{};
+    if (!CreateProcessW(state.executable.c_str(), command.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+                        nullptr, nullptr, &startup, &info)) return static_cast<int>(GetLastError());
+    const UniqueHandle process(info.hProcess), thread(info.hThread);
+    const HANDLE waits[]{process.get(), state.stopEvent};
+    // Finish (including cutover and reply) within the Settings control deadline.
+    const DWORD result = WaitForMultipleObjects(2, waits, FALSE, 9 * 60 * 1000);
+    if (result != WAIT_OBJECT_0) {
+        TerminateProcess(process.get(), ERROR_CANCELLED);
+        WaitForSingleObject(process.get(), 5000);
+        return result == WAIT_TIMEOUT ? ERROR_TIMEOUT : ERROR_CANCELLED;
+    }
+    DWORD code = 0;
+    return GetExitCodeProcess(process.get(), &code) ? static_cast<int>(code) : static_cast<int>(GetLastError());
+}
+
+bool deployWithInputAvailable(ServerState& state, std::size_t worker, int& error, bool& finalReply) {
+    struct Job {
+        xmjd::win::RimeRuntime::ExternalCompileJob compile;
+        ~Job() {
+            if (compile.directory.empty()) return;
+            std::error_code ec;
+            std::filesystem::remove_all(compile.directory, ec);
+        }
+    } job;
+    if (!state.engine.prepareExternalCompile(job.compile, error)) {
+        state.logStage("prepare-failed", 0, error);
+        return false;
+    }
+    const bool external = !job.compile.directory.empty();
+    if (external) {
+        state.logStage("external-compile-start");
+        const auto started = GetTickCount64();
+        error = runExternalCompiler(state, job.compile.directory); // Intentionally outside the input lock.
+        state.logStage("external-compile-end", GetTickCount64() - started, error);
+        if (error) return false;
+    }
+    bool deployed = false;
+    const auto started = GetTickCount64();
+    {
+        std::lock_guard<std::timed_mutex> gate(state.engineGate);
+        if (WaitForSingleObject(state.stopEvent, 0) == WAIT_OBJECT_0) {
+            error = ERROR_CANCELLED;
+            return false;
+        }
+        bool resetSessions = !external;
+        deployed = external ? state.engine.activateExternalCompile(job.compile, resetSessions, error)
+                            : state.engine.redeploy(error);
+        if (resetSessions) {
+            state.resetInputConnections(worker);
+            finalReply = true;
+        }
+    }
+    state.logStage(external ? "external-switch-end" : "built-in-deploy-end", GetTickCount64() - started, error);
+    return deployed;
+}
 
 void connectionWorker(ServerState& state, std::size_t workerIndex) noexcept {
     struct Completion {
@@ -344,61 +433,51 @@ void connectionWorker(ServerState& state, std::size_t workerIndex) noexcept {
                     if (!request) break;
 
                     xmjd::Response response;
+                    response.id = request->id;
+                    response.id.version = xmjd::kProtocolVersion;
                     bool finalControlReply = false;
                     bool shutdownRequested = false;
-                    {
-                        std::unique_lock<std::mutex> gate(state.engineGate, std::try_to_lock);
-                        if (connectionDeploymentEpoch != state.deploymentEpoch.load(std::memory_order_acquire)) {
-                            response.id = request->id;
-                            response.id.version = xmjd::kProtocolVersion;
-                            response.status = xmjd::Status::Stale;
-                        } else if (!verifiedClient->allows(request->operation)) {
-                            response.id = request->id;
-                            response.id.version = xmjd::kProtocolVersion;
-                            response.status = xmjd::Status::InvalidRequest;
-                        } else if (gate.owns_lock() && request->operation == xmjd::Operation::Deploy) {
-                            response.id = request->id;
-                            response.id.version = xmjd::kProtocolVersion;
-                            if (request->id.version != xmjd::kProtocolVersion) {
-                                response.status = xmjd::Status::UnsupportedVersion;
-                            } else if (request->id.connectionEpoch == 0 || request->id.sessionId != 0 ||
-                                       request->id.contextEpoch != 0) {
-                                response.status = xmjd::Status::InvalidRequest;
-                            } else if (!state.deploy) {
-                                response.status = xmjd::Status::Unavailable;
-                            } else {
-                                int deployError = 0;
-                                const bool deployed = state.deploy(deployError);
-                                response.status = deployed ? xmjd::Status::Ok : xmjd::Status::EngineFailure;
-                                response.handled = deployed;
-                                response.diagnosticCode = static_cast<std::uint32_t>(deployError);
-                                // Rime invalidates sessions before attempting the deploy,
-                                // even if rebuilding or loading the scheme later fails.
-                                state.resetInputConnections(workerIndex);
-                                finalControlReply = true;
-                            }
-                        } else if (gate.owns_lock() && request->operation == xmjd::Operation::Shutdown) {
-                            // 方案来源换了之后必须整个重启——Rime 的 shared_data_dir 只在
-                            // initialize 时生效，就地重新部署不会换目录。
-                            response.id = request->id;
-                            response.id.version = xmjd::kProtocolVersion;
-                            if (request->id.version != xmjd::kProtocolVersion ||
-                                request->id.connectionEpoch == 0 || request->id.sessionId != 0 ||
-                                request->id.contextEpoch != 0) {
-                                response.status = xmjd::Status::InvalidRequest;
-                            } else {
-                                response.status = xmjd::Status::Ok;
-                                response.handled = true;
-                                state.setPipe(workerIndex, INVALID_HANDLE_VALUE);
-                                finalControlReply = true;
-                                shutdownRequested = true;
-                            }
-                        } else if (gate.owns_lock()) {
-                            response = broker->dispatch(*request);
-                        } else {
-                            response.id = request->id;
-                            response.id.version = xmjd::kProtocolVersion;
+                    if (!verifiedClient->allows(request->operation)) {
+                        response.status = xmjd::Status::InvalidRequest;
+                    } else if (connectionDeploymentEpoch != state.deploymentEpoch.load(std::memory_order_acquire)) {
+                        response.status = xmjd::Status::Stale;
+                    } else if (request->operation == xmjd::Operation::Deploy || request->operation == xmjd::Operation::Shutdown) {
+                        std::unique_lock<std::mutex> control(state.deploymentGate, std::try_to_lock);
+                        if (!control.owns_lock()) {
                             response.status = xmjd::Status::Busy;
+                        } else if (connectionDeploymentEpoch != state.deploymentEpoch.load(std::memory_order_acquire)) {
+                            response.status = xmjd::Status::Stale;
+                        } else if (request->id.version != xmjd::kProtocolVersion) {
+                            response.status = xmjd::Status::UnsupportedVersion;
+                        } else if (request->id.connectionEpoch == 0 || request->id.sessionId != 0 || request->id.contextEpoch != 0) {
+                            response.status = xmjd::Status::InvalidRequest;
+                        } else if (request->operation == xmjd::Operation::Deploy) {
+                            int deployError = 0;
+                            const bool deployed = deployWithInputAvailable(state, workerIndex, deployError, finalControlReply);
+                            response.status = deployed ? xmjd::Status::Ok : xmjd::Status::EngineFailure;
+                            response.handled = deployed;
+                            response.diagnosticCode = static_cast<std::uint32_t>(deployError);
+                        } else {
+                            response.status = xmjd::Status::Ok;
+                            response.handled = true;
+                            state.setPipe(workerIndex, INVALID_HANDLE_VALUE);
+                            finalControlReply = true;
+                            shutdownRequested = true;
+                        }
+                    } else {
+                        std::unique_lock<std::timed_mutex> gate(state.engineGate, std::defer_lock);
+                        // Absorb brief contention without queueing behind a long operation
+                        // or spending the TIP's full 50 ms round-trip budget on the lock.
+                        if (!gate.try_lock_for(std::chrono::milliseconds(10))) {
+                            response.status = xmjd::Status::Busy;
+                        } else if (connectionDeploymentEpoch != state.deploymentEpoch.load(std::memory_order_acquire)) {
+                            response.status = xmjd::Status::Stale;
+                        } else {
+                            const auto started = GetTickCount64();
+                            response = broker->dispatch(*request);
+                            gate.unlock();
+                            const auto elapsed = GetTickCount64() - started;
+                            if (elapsed >= 250) state.logStage(operationName(request->operation), elapsed);
                         }
                     }
                     if (request->wantsAppearance && response.status == xmjd::Status::Ok &&
@@ -425,8 +504,13 @@ void connectionWorker(ServerState& state, std::size_t workerIndex) noexcept {
                     }
                     if (!xmjd::win::writeFrame(pipe.get(), encoded, xmjd::kInputDeadlineMs)) break;
                 }
-                std::lock_guard<std::mutex> gate(state.engineGate);
-                broker.reset();
+                const auto started = GetTickCount64();
+                {
+                    std::lock_guard<std::timed_mutex> gate(state.engineGate);
+                    broker.reset();
+                }
+                const auto elapsed = GetTickCount64() - started;
+                if (elapsed >= 250) state.logStage("connection-cleanup", elapsed);
             }
             state.setPipe(workerIndex, INVALID_HANDLE_VALUE);
             DisconnectNamedPipe(pipe.get());
@@ -436,7 +520,7 @@ void connectionWorker(ServerState& state, std::size_t workerIndex) noexcept {
         }
     } catch (...) {
         if (broker) {
-            std::lock_guard<std::mutex> gate(state.engineGate);
+            std::lock_guard<std::timed_mutex> gate(state.engineGate);
             broker.reset();
         }
     }
@@ -544,13 +628,36 @@ int runHost(int argc, wchar_t** argv) {
         return healthCheck(xmjd::win::modulePath());
     }
     const bool deploy = argc == 2 && std::wstring_view(argv[1]) == L"--deploy";
-    if (argc > 2 || (argc == 2 && !deploy)) {
+    const bool compile = argc == 3 && std::wstring_view(argv[1]) == L"--compile-external" &&
+                         xmjd::win::detail::validExternalCompileJob(argv[2]);
+    if (!compile && (argc > 2 || (argc == 2 && !deploy))) {
         std::cerr << "usage-error\n";
         return kExitUsage;
     }
     if (!isOrdinaryInteractiveUser()) {
         std::cerr << "identity-error\n";
         return kExitIdentity;
+    }
+
+    const auto executablePath = xmjd::win::modulePath();
+    const auto root = xmjd::win::dataRoot();
+    if (executablePath.empty() || !executablePath.is_absolute() || root.empty()) return kExitRuntime;
+    const auto executableDirectory = executablePath.parent_path();
+    if (compile) {
+        // This worker never opens the live profile or its input pipe. It may
+        // only build a job directly under this user's staging directory.
+        const auto staging = root / L"Staging";
+        const auto workspace = staging / argv[2];
+        for (const auto& dir : {root, staging, workspace}) {
+            const DWORD attrs = GetFileAttributesW(dir.c_str());
+            if (attrs == INVALID_FILE_ATTRIBUTES || !(attrs & FILE_ATTRIBUTE_DIRECTORY) ||
+                (attrs & FILE_ATTRIBUTE_REPARSE_POINT)) return kExitDataLock;
+        }
+        DataRootLock jobLock;
+        if (!jobLock.acquire(workspace)) return kExitDataLock;
+        xmjd::win::RimeRuntime compiler(executableDirectory, workspace);
+        int error = 0;
+        return compiler.compileExternal(error) ? 0 : (error ? error : kExitRuntime);
     }
 
     const std::wstring mutexName = currentLogonMutexName();
@@ -564,15 +671,8 @@ int runHost(int argc, wchar_t** argv) {
         return kExitAlreadyRunning;
     }
 
-    const auto executablePath = xmjd::win::modulePath();
-    if (executablePath.empty() || !executablePath.is_absolute()) {
-        std::cerr << "runtime-error 10\n";
-        return kExitRuntime;
-    }
-    const auto executableDirectory = executablePath.parent_path();
-    const auto root = xmjd::win::dataRoot();
     DataRootLock dataLock;
-    if (root.empty() || !dataLock.acquire(root)) {
+    if (!dataLock.acquire(root)) {
         std::cerr << "data-root-busy\n";
         return kExitDataLock;
     }
@@ -610,8 +710,7 @@ int runHost(int argc, wchar_t** argv) {
         return kExitPipe;
     }
 
-    ServerState state(runtime);
-    state.deploy = [&runtime](int& error) { return runtime.redeploy(error); };
+    ServerState state(runtime, executablePath, root);
     state.stopEvent = stopEvent.get();
     state.workersDoneEvent = workersDoneEvent.get();
     state.firstPipe = firstPipe.get();

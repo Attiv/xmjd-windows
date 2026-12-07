@@ -18,6 +18,7 @@
 namespace xmjd::win {
 namespace detail {
 bool writeSettingsSchemaFile(const std::filesystem::path& path, std::string_view schema);
+bool validExternalCompileJob(std::wstring_view name) noexcept;
 }
 
 class RimeRuntime final : public Engine {
@@ -28,6 +29,17 @@ public:
     RimeRuntime& operator=(const RimeRuntime&) = delete;
 
     bool initialize(bool explicitDeploy, int& errorCode);
+    struct ExternalCompileJob {
+        std::filesystem::path directory;
+        std::filesystem::path source;
+        std::string configuredSource;
+        std::string schema;
+    };
+    // Preparation and the child compiler do not access the live librime instance.
+    // An empty job is the built-in sources path.
+    bool prepareExternalCompile(ExternalCompileJob& job, int& errorCode) const;
+    bool compileExternal(int& errorCode);
+    bool activateExternalCompile(const ExternalCompileJob& job, bool& resetSessions, int& errorCode);
     // Rebuilds Rime's compiled data from the current user configuration. Active
     // sessions are destroyed; clients must create fresh sessions afterwards.
     bool redeploy(int& errorCode);
@@ -58,6 +70,7 @@ private:
 
     bool loadLibrary(int& errorCode);
     void stopRime() noexcept;
+    bool initializeImpl(bool explicitDeploy, bool preparedExternal, int& errorCode);
     bool publishResources(bool explicitDeploy, bool& pendingInitialDeploy, int& errorCode);
     bool recoverResourceJournal(bool& pendingInitialDeploy, int& errorCode);
     bool validateSchemas(int& errorCode);

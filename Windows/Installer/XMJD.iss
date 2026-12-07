@@ -29,7 +29,7 @@ UsePreviousGroup=no
 PrivilegesRequired=admin
 ArchitecturesAllowed=x64os
 ArchitecturesInstallIn64BitMode=x64os
-MinVersion=10.0.22000
+MinVersion=10.0.19045
 OutputDir={#OutputDirectory}
 OutputBaseFilename=XMJD-{#AppVersion}-windows-x64-setup
 SetupIconFile=..\Resources\XMJD.ico
@@ -66,6 +66,7 @@ Filename: "{sys}\icacls.exe"; Parameters: """{app}"" /grant *S-1-15-2-1:(OI)(CI)
 Filename: "{app}\XMJDSettings.exe"; Description: "打开星猫键道设置并选择输入方案"; Flags: postinstall nowait skipifsilent runasoriginaluser
 
 [Messages]
+WinVersionTooLowError=XMJD requires 64-bit Windows 10 version 22H2 or newer (including Windows 11).
 FinishedLabel=XMJD has been installed and registered for x64 and x86 applications.%n%nUse the Start Menu shortcut "星猫键道设置" to choose an input scheme. Then add XMJD in Windows Settings and press Win+Space. The Host starts in your normal desktop session when XMJD is activated or at your next sign-in. Your default input method was not changed.
 ConfirmUninstall=Remove XMJD and its x64/x86 input-method registration?%n%nYour local XMJD user data will be preserved. Applications using the input method will not be closed. A restart may be required to remove loaded program files.
 
@@ -334,17 +335,13 @@ end;
 
 function InitializeSetup: Boolean;
 var
-  Version: TWindowsVersion;
   Index: Integer;
 begin
   for Index := 1 to ParamCount do
     if CompareText(ParamStr(Index), '/REPAIR') = 0 then
       RepairMode := True;
-  GetWindowsVersionEx(Version);
-  Result := (Version.Major = 10) and (Version.Build >= 22000);
-  if not Result then
-    SuppressibleMsgBox('XMJD requires an x64 Windows build 22000 or newer (Windows 11). ARM64 is not supported.',
-      mbCriticalError, MB_OK, IDOK);
+  { Inno applies MinVersion and ArchitecturesAllowed before entering here. }
+  Result := True;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;

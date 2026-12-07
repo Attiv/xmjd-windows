@@ -38,8 +38,11 @@ reskin.
 ## Planning Assumptions
 
 - Initial target: Windows 11 on x64 hardware, with both x64 and x86 TSF DLLs.
-- Windows ARM64, Windows 10, automatic updates, and Store distribution are not
-  first-release requirements.
+  Starting with 0.1.5+41, the installer also accepts Windows 10 22H2 x64
+  (build 19045). Client desktop acceptance on Windows 10 is separate from
+  the installer policy check and Windows Server CI.
+- Windows 10 before 22H2, x86 Windows, and Windows ARM64 are out of scope.
+  Automatic updates and Store distribution are not first-release requirements.
 - Full Mac feature parity is phased; reliable independent typing is the first
   acceptance gate.
 
@@ -374,7 +377,7 @@ framework without need. Each non-trivial boundary needs a small executable test.
 | Assistant | Valid recognition/translation to unchanged supported field | Focus/content/selection change, new composition, API timeout, microphone loss, caret failure after write, protected control. |
 | Sync | Fixture merge is idempotent and cross-client compatible | Row-order conflict, reset mismatch, 412, bad ETag, redirect, oversize, upload accepted/disk failure, interruption recovery. |
 
-M2 manual matrix: Windows 11 x64 with architecture/build recorded; a minimal x64
+M2 manual matrix: Windows 10 22H2 x64 and Windows 11 x64 with architecture/build recorded; a minimal x64
 Win32 Edit/RichEdit harness, an x86 harness, Notepad, Edge/Chrome, VS Code/Electron,
 and one real chat editor used by the owner. Test Office when available; do not
 mark an uninstalled app passed. Include profile switching, Esc, candidate mouse

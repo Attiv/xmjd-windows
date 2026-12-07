@@ -22,6 +22,8 @@ jobs:
         shell: powershell
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+      - name: Check installer platform boundaries
+        run: .\Windows\ci\test-installer-platform.ps1
       - name: Build x64 and x86; run native CTest
         run: |
           $ErrorActionPreference = 'Stop'

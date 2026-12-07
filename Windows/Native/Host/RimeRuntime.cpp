@@ -168,10 +168,8 @@ std::filesystem::path externalProfile(const std::filesystem::path& root, const s
     return root / L"UserData" / L"ExternalRime" / std::to_wstring(hash);
 }
 
-bool publishExternalSource(const std::filesystem::path& source, const std::filesystem::path& target) {
-    const auto profile = target.parent_path();
-    const auto next = profile / L"Incoming";
-    const auto previous = profile / L"Previous";
+bool recoverExternalSnapshot(const std::filesystem::path& target) {
+    const auto previous = target.parent_path() / L"Previous";
     std::error_code ec;
     // Recover the last completed snapshot if publication was interrupted.
     if (hasDirectory(previous)) {
@@ -180,10 +178,15 @@ bool publishExternalSource(const std::filesystem::path& source, const std::files
         } else {
             std::filesystem::rename(previous, target, ec);
         }
-        if (ec) return false;
     }
-    std::filesystem::remove_all(next, ec);
-    if (ec || !copyResources(source, next, ResourceCopy::ExternalSource)) return false;
+    return !ec;
+}
+
+bool publishExternalSnapshot(const std::filesystem::path& next, const std::filesystem::path& target) {
+    const auto previous = target.parent_path() / L"Previous";
+    std::error_code ec;
+    std::filesystem::create_directories(target.parent_path(), ec);
+    if (ec) return false;
     if (hasDirectory(target)) {
         if (!copyResources(target, next, ResourceCopy::RuntimeState)) return false;
         std::filesystem::rename(target, previous, ec);
@@ -195,6 +198,14 @@ bool publishExternalSource(const std::filesystem::path& source, const std::files
         return false;
     }
     return true;
+}
+
+bool publishExternalSource(const std::filesystem::path& source, const std::filesystem::path& target) {
+    if (!recoverExternalSnapshot(target)) return false;
+    const auto next = target.parent_path() / L"Incoming";
+    std::error_code ec;
+    std::filesystem::remove_all(next, ec);
+    return !ec && copyResources(source, next, ResourceCopy::ExternalSource) && publishExternalSnapshot(next, target);
 }
 
 bool validateResourceTree(const std::filesystem::path& directory) {
@@ -269,6 +280,13 @@ std::string takeCommit(RimeApi* api, RimeSessionId session) {
 }
 } // namespace
 
+bool detail::validExternalCompileJob(std::wstring_view name) noexcept {
+    constexpr std::wstring_view prefix = L"ExternalCompile-";
+    if (name.size() <= prefix.size() || name.size() > 80 || name.substr(0, prefix.size()) != prefix) return false;
+    const auto suffix = name.substr(prefix.size());
+    return std::all_of(suffix.begin(), suffix.end(), [](wchar_t c) { return c == L'-' || (c >= L'0' && c <= L'9'); });
+}
+
 bool detail::writeSettingsSchemaFile(const std::filesystem::path& path, std::string_view schema) {
     if (!validSchemaId(schema)) return false;
     const auto existing = readSmallFile(path, 64 * 1024);
@@ -321,7 +339,6 @@ RimeRuntime::~RimeRuntime() {
 void RimeRuntime::stopRime() noexcept {
     ready_ = false;
     correctionSchemas_.clear();
-    ready_ = false;
     if (api_) {
         for (auto& entry : sessions_) {
             if (entry.second.id) api_->destroy_session(entry.second.id);
@@ -333,6 +350,10 @@ void RimeRuntime::stopRime() noexcept {
 }
 
 bool RimeRuntime::initialize(bool explicitDeploy, int& errorCode) {
+    return initializeImpl(explicitDeploy, false, errorCode);
+}
+
+bool RimeRuntime::initializeImpl(bool explicitDeploy, bool preparedExternal, int& errorCode) {
     errorCode = 0;
     try {
         if (!rootDirectory_.is_absolute()) {
@@ -344,9 +365,13 @@ bool RimeRuntime::initialize(bool explicitDeploy, int& errorCode) {
         stagingDirectory_ = rootDirectory_ / L"Staging";
         backupDirectory_ = rootDirectory_ / L"Backups";
         const auto logDirectory = rootDirectory_ / L"Logs";
+        const auto deployMarker = stagingDirectory_ / L".xmjd-deploy-pending";
+        const bool settingsDeployPending = hasFile(deployMarker);
         std::error_code ec;
         const auto configuredSource = readSettingsValue("scheme_source");
         std::filesystem::path externalSource;
+        std::filesystem::path externalReadyMarker;
+        bool reuseExternalBuild = false;
         usingExternalSource_ = !configuredSource.empty();
         if (usingExternalSource_) {
             if (!resolveSchemeSource(configuredSource, externalSource)) {
@@ -356,7 +381,16 @@ bool RimeRuntime::initialize(bool explicitDeploy, int& errorCode) {
             // Both Rime's custom patch resolver and scheme Lua that calls
             // get_user_data_dir() must see the selected source, not the built-in profile.
             userDirectory_ = externalProfile(rootDirectory_, externalSource) / L"Rime";
-            if (!publishExternalSource(externalSource, userDirectory_)) {
+            const auto build = userDirectory_ / L"build";
+            externalReadyMarker = build / L".xmjd-external-ready";
+            reuseExternalBuild = !explicitDeploy && (preparedExternal || !settingsDeployPending) &&
+                readSmallFile(externalReadyMarker) == std::optional<std::string>(XMJD_VERSION_STRING) &&
+                hasFile(build / L"default.yaml");
+            if (preparedExternal && !reuseExternalBuild) {
+                errorCode = kRuntimeErrorDeployment;
+                return false;
+            }
+            if (!reuseExternalBuild && !publishExternalSource(externalSource, userDirectory_)) {
                 errorCode = kRuntimeErrorResources;
                 return false;
             }
@@ -379,11 +413,9 @@ bool RimeRuntime::initialize(bool explicitDeploy, int& errorCode) {
         if (ec) { errorCode = kRuntimeErrorPaths; return false; }
         const auto journal = stagingDirectory_ / L"resource-deploy.journal";
         bool recoveredInitialDeploy = false;
-        const auto deployMarker = stagingDirectory_ / L".xmjd-deploy-pending";
-        const bool settingsDeployPending = hasFile(deployMarker);
         bool pendingInitialDeploy = false;
         if (usingExternalSource_) {
-            pendingInitialDeploy = true;
+            pendingInitialDeploy = !reuseExternalBuild;
         } else {
             if (!hasFile(journal) && !hasFile(stagingDirectory_ / L".xmjd-resource-pending") &&
                 hasDirectory(sharedDirectory_) && !hasPublishedMarker(sharedDirectory_)) {
@@ -422,12 +454,20 @@ bool RimeRuntime::initialize(bool explicitDeploy, int& errorCode) {
             if (!runDeployment(errorCode)) return false;
         }
         prepareCorrection();
-        if (!validateSchemas(errorCode)) return false;
-        if (!loadSelectedSchema()) {
-            errorCode = kRuntimeErrorSchema;
+        if (!validateSchemas(errorCode) || !loadSelectedSchema()) {
+            if (reuseExternalBuild && !preparedExternal) {
+                stopRime();
+                return initialize(true, errorCode);
+            }
+            if (!errorCode) errorCode = kRuntimeErrorSchema;
             return false;
         }
         if (pendingInitialDeploy) {
+            if (usingExternalSource_) {
+                // Only a successfully compiled and validated local snapshot may be reused.
+                // The source directory's build tree is never imported.
+                (void)writeFile(externalReadyMarker, XMJD_VERSION_STRING);
+            }
             if (!usingExternalSource_ && !writeFile(sharedDirectory_ / L".xmjd-resource-ready", "xmjd6\n")) {
                 errorCode = kRuntimeErrorResources;
                 return false;
@@ -450,7 +490,8 @@ bool RimeRuntime::initialize(bool explicitDeploy, int& errorCode) {
             // Best effort: a leftover marker only causes one extra deployment.
             DeleteFileW(deployMarker.c_str());
         }
-        if (explicitDeploy || !probeUpToDate()) writeEngineProbe();
+        if (preparedExternal) DeleteFileW(deployMarker.c_str());
+        if (pendingInitialDeploy || explicitDeploy || preparedExternal || !probeUpToDate()) writeEngineProbe();
         ready_ = true;
         return true;
     } catch (const std::filesystem::filesystem_error&) {
@@ -772,6 +813,68 @@ bool RimeRuntime::sessionHealthy(RimeSessionId session, const char* expectedSche
     if (!api_->get_status(session, &status)) return false;
     return !status.is_disabled && status.schema_id && status.schema_id[0] &&
            (!expectedSchema || std::string_view(status.schema_id) == expectedSchema);
+}
+
+bool RimeRuntime::prepareExternalCompile(ExternalCompileJob& job, int& errorCode) const {
+    errorCode = 0;
+    job.configuredSource = readSettingsValue("scheme_source");
+    if (job.configuredSource.empty()) return true;
+    job.schema = readSettingsSchema();
+    if (!resolveSchemeSource(job.configuredSource, job.source) ||
+        !recoverExternalSnapshot(externalProfile(rootDirectory_, job.source) / L"Rime")) {
+        errorCode = kRuntimeErrorResources;
+        return false;
+    }
+    const auto workspace = rootDirectory_ / L"Staging" / (L"ExternalCompile-" + uniqueSuffix());
+    std::error_code ec;
+    if (!std::filesystem::create_directory(workspace, ec)) {
+        errorCode = kRuntimeErrorPaths;
+        return false;
+    }
+    job.directory = workspace; // The caller owns cleanup even if writing the job fails.
+    if (!writeFile(workspace / L"settings.ini", "schema=" + job.schema + "\nscheme_source=" + utf8(job.source) + "\n")) {
+        errorCode = kRuntimeErrorPaths;
+        return false;
+    }
+    return true;
+}
+
+// Runs in the compiler process, with its own librime globals and data root.
+bool RimeRuntime::compileExternal(int& errorCode) {
+    if (readSettingsValue("scheme_source").empty()) {
+        errorCode = kRuntimeErrorResources;
+        return false;
+    }
+    if (!initialize(true, errorCode)) return false;
+    stopRime();
+    const auto prepared = rootDirectory_ / L"Prepared";
+    if (!copyResources(userDirectory_, prepared, ResourceCopy::ExternalSource) ||
+        !copyResources(compiledDirectory_, prepared / L"build")) {
+        errorCode = kRuntimeErrorResources;
+        return false;
+    }
+    return true;
+}
+
+bool RimeRuntime::activateExternalCompile(const ExternalCompileJob& job, bool& resetSessions, int& errorCode) {
+    resetSessions = false;
+    const auto snapshot = job.directory / L"Prepared";
+    std::filesystem::path currentSource;
+    if (readSettingsValue("scheme_source") != job.configuredSource || readSettingsSchema() != job.schema ||
+        !resolveSchemeSource(job.configuredSource, currentSource) || currentSource != job.source ||
+        readSmallFile(snapshot / L"build" / L".xmjd-external-ready") != std::optional<std::string>(XMJD_VERSION_STRING)) {
+        errorCode = kRuntimeErrorDeployment;
+        return false;
+    }
+    // Only switch now: preserve the active profile's latest user state after its
+    // database handles have closed, then open the precompiled snapshot.
+    stopRime();
+    resetSessions = true;
+    if (!publishExternalSnapshot(snapshot, externalProfile(rootDirectory_, job.source) / L"Rime")) {
+        errorCode = kRuntimeErrorResources;
+        return false;
+    }
+    return initializeImpl(false, true, errorCode);
 }
 
 bool RimeRuntime::redeploy(int& errorCode) {

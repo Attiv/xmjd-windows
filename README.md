@@ -1,6 +1,6 @@
 # 星猫键道 Windows 原生版
 
-星猫键道独立 Windows 版本，当前版本 **0.1.5+37**。采用原生 C++17 TSF 前端，提供 x64/x86 输入法 DLL，由一个 x64 Host 运行 librime。无需安装 Weasel，也不读取或修改 Weasel 的用户目录。
+星猫键道独立 Windows 版本。采用原生 C++17 TSF 前端，提供 x64/x86 输入法 DLL，由一个 x64 Host 运行 librime。无需安装 Weasel，也不读取或修改 Weasel 的用户目录。
 
 ## 下载并安装
 
@@ -8,16 +8,16 @@
 
 公开安装包和 SHA-256 校验值见 [GitHub Releases](https://github.com/Attiv/xmjd-windows/releases)（无需登录）。
 
-1. 下载 `XMJD-0.1.5+37-windows-x64-setup.exe`。支持 Windows 11 x64；不支持 ARM64。
+1. 下载对应版本的 `windows-x64-setup.exe`。从 **0.1.5+41** 起，安装包允许 **Windows 10 22H2（内部版本 19045）和 Windows 11 x64**；更早的包仍要求 Windows 11 x64。Windows 10 21H2 及更早版本、32 位 Windows 和 ARM64 不在支持范围内。
 2. 运行安装程序并允许管理员安装。程序自动安装并注册 x64/x86 输入法，无需安装开发工具或执行构建命令。
 3. 安装结束后会以普通用户身份打开**星猫键道设置**。如果窗口没有出现，从开始菜单打开“星猫键道 → 星猫键道设置”。
 4. 在设置里选择输入方案，点击**应用并部署**，等待词典编译完成；需要外部方案或换皮肤，见下面两节。
-5. 返回普通桌面会话，在中文语言的键盘选项中添加或选择 **XMJD**，再用 **Win+Space** 切换。安装程序不修改默认输入法。
+5. 返回普通桌面会话，在中文语言的键盘选项中添加或选择 **XMJD**，再用 **Win+Space** 切换。Win10 的入口是 **设置 → 时间和语言 → 语言 → 中文（简体，中国）→ 选项 → 添加键盘**。安装程序不修改默认输入法。
 6. 首次使用要部署方案和词典，请等待初始化。必要时注销后重新登录，再切换到 XMJD。
 
 安装程序目前没有商业代码签名证书。请从本仓库 Release 下载，并按附件中的 `SHA256SUMS.txt` 核对。Windows 可能显示未知发布者提示。
 
-程序目录：`%ProgramFiles%\XMJD\0.1.5+37`。用户数据独立保存在 `%LOCALAPPDATA%\XMJD`，包括 `SharedData`、`UserData`、`Staging`、`Backups`、`Logs`。正常运行使用普通用户权限；Host 不以管理员、受限令牌或 AppContainer 身份启动。
+程序目录：`%ProgramFiles%\XMJD\<版本>`。用户数据独立保存在 `%LOCALAPPDATA%\XMJD`，包括 `SharedData`、`UserData`、`Staging`、`Backups`、`Logs`。正常运行使用普通用户权限；Host 不以管理员、受限令牌或 AppContainer 身份启动。
 
 ## 设置与方案选择
 

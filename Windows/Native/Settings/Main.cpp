@@ -432,6 +432,12 @@ bool writeBundledSchemaList(const std::string& selected, std::wstring& error) {
     return true;
 }
 
+bool markDeploymentPending(std::wstring& error) {
+    if (writeFileAtomic(deployMarkerPath(), "pending\n")) return true;
+    error = L"无法写入部署标记：" + deployMarkerPath().wstring();
+    return false;
+}
+
 bool writeConfiguration(const std::string& selected, std::wstring& error) {
     if (!validSchemaId(selected) ||
         std::none_of(g_schemas.begin(), g_schemas.end(), [&](const auto& schema) { return schema.id == selected; })) {
@@ -443,10 +449,7 @@ bool writeConfiguration(const std::string& selected, std::wstring& error) {
         error = L"无法写入设置文件：" + settingsPath().wstring();
         return false;
     }
-    if (!writeFileAtomic(deployMarkerPath(), "pending\n")) {
-        error = L"无法写入部署标记：" + deployMarkerPath().wstring();
-        return false;
-    }
+    if (!markDeploymentPending(error)) return false;
     appendLog(L"apply schema=" + xmjd::win::widen(selected));
     return true;
 }
@@ -482,11 +485,15 @@ bool isElevated() {
     return elevated;
 }
 
-enum class HostState { Unavailable, Ready, Error };
+enum class HostState { Unavailable, Ready, Busy, Error };
 
 HostState queryHealth(std::wstring& detail) {
     xmjd::win::PipeClient client;
     if (!client.connect(hostPath())) {
+        if (client.connectFailureCode() == ERROR_PIPE_BUSY) {
+            detail = L"引擎正在处理其他请求";
+            return HostState::Busy;
+        }
         detail = L"引擎未运行";
         return HostState::Unavailable;
     }
@@ -502,6 +509,10 @@ HostState queryHealth(std::wstring& detail) {
     if (response->status == xmjd::Status::Ok && response->handled) {
         detail = L"引擎已就绪";
         return HostState::Ready;
+    }
+    if (response->status == xmjd::Status::Busy) {
+        detail = L"引擎正在处理其他请求";
+        return HostState::Busy;
     }
     detail = L"引擎尚未就绪（" + xmjd::win::widen(xmjd::statusName(response->status)) + L"）";
     return HostState::Error;
@@ -542,16 +553,31 @@ bool waitForHealth(DWORD timeoutMs, std::wstring& detail) {
 
 bool deployNow(std::wstring& error) {
     xmjd::win::PipeClient client;
-    if (!client.connect(hostPath())) {
-        error = L"引擎未运行，无法立即部署。";
-        return false;
-    }
+    const ULONGLONG started = GetTickCount64();
+    constexpr DWORD kBusyWaitMs = 15000;
     xmjd::Request request;
     request.operation = xmjd::Operation::Deploy;
-    request.id.connectionEpoch = client.epoch();
-    request.id.sequence = 1;
-    const ULONGLONG started = GetTickCount64();
-    const auto response = client.transact(request, kDeployTimeoutMs, true);
+    std::optional<xmjd::Response> response;
+    for (;;) {
+        if (client.connected() || client.connect(hostPath())) {
+            request.id.connectionEpoch = client.epoch();
+            ++request.id.sequence;
+            response = client.transact(request, kDeployTimeoutMs, true);
+            // Only repeat an explicit Busy rejection, not an unknown result.
+            if (!response || response->status != xmjd::Status::Busy) break;
+        } else if (client.connectFailureCode() != ERROR_PIPE_BUSY) {
+            error = L"无法连接引擎以部署方案。";
+            appendLog(L"deploy connect failed win32=" + std::to_wstring(client.connectFailureCode()));
+            return false;
+        }
+        if (GetTickCount64() - started >= kBusyWaitMs) {
+            error = L"引擎仍在处理上一次操作。请等设置显示“已就绪”后再部署。";
+            appendLog(L"deploy busy timeout");
+            return false;
+        }
+        pumpMessages();
+        Sleep(250);
+    }
     const auto elapsed = GetTickCount64() - started;
     if (!response) {
         error = L"未收到有效的部署结果（用时 " + std::to_wstring(elapsed / 1000) +
@@ -574,7 +600,7 @@ bool deployNow(std::wstring& error) {
 bool ensureDeployed(std::wstring& error) {
     std::wstring detail;
     const HostState state = queryHealth(detail);
-    if (state == HostState::Ready) {
+    if (state != HostState::Unavailable) {
         if (!deployNow(error)) return false;
         if (!waitForHealth(15000, detail)) {
             error = L"部署已完成，但引擎没有恢复响应：" + detail;
@@ -582,19 +608,17 @@ bool ensureDeployed(std::wstring& error) {
         }
         return true;
     }
-    if (!startHost()) {
-        if (!waitForHealth(60000, detail)) {
-            error = L"无法启动 XMJDHost.exe。请确认以普通用户身份运行，并检查程序目录。";
-            appendLog(L"start host failed: " + detail);
-            return false;
-        }
-        return true;
-    }
-    if (!waitForHealth(180000, detail)) {
+    const bool launched = startHost();
+    if (!waitForHealth(launched ? 180000 : 60000, detail)) {
         error = L"引擎启动或部署超时。请查看 " + (g_dataRoot / L"Logs").wstring() + L" 后重试。";
         appendLog(L"host health timeout: " + detail);
         return false;
     }
+    // If another client launched the Host just before this request, its
+    // startup may not have seen the marker. Don't report the old scheme ready.
+    std::error_code ec;
+    if (std::filesystem::exists(deployMarkerPath(), ec) || ec) return deployNow(error);
+    appendLog(L"deploy ok on host startup");
     return true;
 }
 
@@ -1113,10 +1137,14 @@ void applySelection() {
 
 void redeployOnly() {
     if (g_busy) return;
+    std::wstring error;
+    if (!markDeploymentPending(error)) {
+        showError(error);
+        return;
+    }
     setBusy(true);
     setStatus(L"正在重新部署，请稍候…");
     UpdateWindow(g_dialog);
-    std::wstring error;
     const bool ok = ensureDeployed(error);
     setBusy(false);
     refreshStatus();
@@ -1139,35 +1167,33 @@ void startEngine() {
     }
 }
 
-// 换方案来源后必须重启引擎：shared_data_dir 只在 initialize 时读取。
-bool restartHostForSourceChange(std::wstring& detail) {
-    xmjd::win::PipeClient client;
-    if (!client.connect(hostPath())) {
-        detail = L"引擎本来就没在运行";
-        return true;
-    }
-    xmjd::Request request;
-    request.operation = xmjd::Operation::Shutdown;
-    request.id.connectionEpoch = client.epoch();
-    request.id.sequence = 1;
-    const auto response = client.transact(request, 5000, true);
-    if (!response || response->status != xmjd::Status::Ok) {
-        detail = L"引擎没有接受重启请求（" +
-                 xmjd::win::widen(xmjd::statusName(response ? response->status : xmjd::Status::Unavailable)) +
-                 L"），下次登录后才会换目录。";
-        appendLog(L"shutdown request failed");
-        return false;
-    }
-    for (int waited = 0; waited < 8000; waited += 100) {
-        std::wstring probe;
-        if (queryHealth(probe) == HostState::Unavailable) {
-            detail = L"已重启";
-            return true;
+bool deployChangedSource(const std::string& previousSource, const std::string& previousSchema) {
+    setBusy(true);
+    setStatus(L"正在验证并部署方案来源，请稍候…");
+    UpdateWindow(g_dialog);
+    std::wstring error;
+    // The Host can reinitialize librime and reset its input sessions in place.
+    // Keeping the same Host avoids concurrent restart attempts from focused apps.
+    const bool applied = markDeploymentPending(error) && ensureDeployed(error);
+    if (!applied) {
+        std::wstring recoveryError;
+        const bool restored = updateSettings({{"scheme_source", previousSource}, {"schema", previousSchema}});
+        if (restored && markDeploymentPending(recoveryError) && ensureDeployed(recoveryError)) {
+            error += L"\n\n已恢复上一个方案来源和输入引擎。";
+            appendLog(L"previous scheme source restored");
+        } else {
+            error += restored ? L"\n\n已恢复上一个方案来源，但引擎尚未恢复：" + recoveryError
+                              : L"\n\n无法恢复上一个方案来源设置。";
+            appendLog(L"scheme source recovery failed: " + recoveryError);
         }
-        Sleep(100);
     }
-    detail = L"引擎 8 秒内没有退出，重启后再试。";
-    return false;
+    loadSchemas();
+    refreshSchemaList(-1);
+    refreshSourceLabel();
+    setBusy(false);
+    refreshStatus();
+    if (!applied) showError(L"无法切换方案来源：\n\n" + error);
+    return applied;
 }
 
 void chooseSchemeSource() {
@@ -1175,6 +1201,7 @@ void chooseSchemeSource() {
     const auto folder = pickFolder(L"选择 Rime 方案目录（根层要有 default.yaml 和 *.schema.yaml）");
     if (!folder) return;
     const auto oldSource = settingsValue("scheme_source");
+    const auto oldSchema = settingsValue("schema");
     std::size_t schemas = 0;
     std::wstring error;
     if (!setSchemeSource(*folder, error, schemas)) {
@@ -1182,35 +1209,19 @@ void chooseSchemeSource() {
         return;
     }
     const auto resolved = xmjd::win::widen(settingsValue("scheme_source"));
-    loadSchemas();
-    refreshSchemaList(-1);
-    refreshSourceLabel();
-    // Rime 的 shared_data_dir 只在初始化时生效，必须重启引擎才会真的换目录。
-    std::wstring stopped;
-    const bool restarted = restartHostForSourceChange(stopped);
-    appendLog(L"scheme source = " + resolved + L"，方案 " + std::to_wstring(schemas));
-    if (!restarted) {
+    const auto previous = xmjd::win::widen(oldSource);
+    if (CompareStringOrdinal(resolved.c_str(), -1, previous.c_str(), -1, TRUE) == CSTR_EQUAL) {
         MessageBoxW(g_dialog,
-                    (L"方案来源已记录，但引擎没重启成功：" + stopped +
-                     L"\n\n下次登录后会按这个目录启动。").c_str(),
-                    L"星猫键道设置", MB_OK | MB_ICONWARNING);
+                    L"已经在使用这个方案目录。若修改了目录中的文件，点击“重新部署”即可。",
+                    L"星猫键道设置", MB_OK | MB_ICONINFORMATION);
         return;
     }
-    // 起一次引擎确认真的能编译。编译不过就自动回退，不能让人卡在"输入法不工作"。
-    startHost();
-    std::wstring health;
-    if (!waitForHealth(150000, health)) {
-        updateSettings({{"scheme_source", oldSource}});
-        std::wstring ignored;
-        restartHostForSourceChange(ignored);
-        loadSchemas();
-        refreshSchemaList(-1);
-        refreshSourceLabel();
+    appendLog(L"scheme source requested: " + resolved + L"，方案 " + std::to_wstring(schemas));
+    if (!deployChangedSource(oldSource, oldSchema)) {
         appendLog(L"scheme source rejected: " + resolved);
-        showError(L"这个目录编译失败，已恢复上一个方案来源。\n\n" + health +
-                  L"\n\n常见原因：目录里缺 default.yaml 依赖的词典、或方案本身有语法错误。");
         return;
     }
+    appendLog(L"scheme source active: " + resolved);
     MessageBoxW(g_dialog,
                 (L"方案来源已设为：\n" + resolved + L"\n\n读到 " + std::to_wstring(schemas) +
                  L" 个方案，引擎已按这个目录编译完成。"
@@ -1236,35 +1247,18 @@ void removeSchemeSource() {
     if (g_busy) return;
     if (MessageBoxW(g_dialog,
                     L"改回内置方案目录？\n\n你选的那个目录不会被改动或删除；"
-                    L"用户词库和皮肤设置都保留。引擎会重启并重新部署内置方案。",
+                    L"用户词库和皮肤设置都保留。引擎会重新部署内置方案。",
                     L"星猫键道设置", MB_YESNO | MB_ICONQUESTION) != IDYES) {
         return;
     }
+    const auto oldSource = settingsValue("scheme_source");
+    const auto oldSchema = settingsValue("schema");
     if (!updateSettings({{"scheme_source", ""}, {"schema", "xmjd6"}})) {
         showError(L"无法保存内置方案设置。");
         return;
     }
-    std::wstring stopped;
-    const bool restarted = restartHostForSourceChange(stopped);
-    std::error_code cleanEc;
-    std::filesystem::remove_all(importedSchemesPath(), cleanEc);
-    loadSchemas();
-    refreshSchemaList(-1);
-    refreshSourceLabel();
-    MessageBoxW(g_dialog,
-                (L"已改回内置方案目录。" + (restarted ? L"引擎已重启。" : stopped)).c_str(),
-                L"星猫键道设置", MB_OK | MB_ICONINFORMATION);
-    return;
-    std::wstring error;
-    if (!removeImportedSchemes(error)) {
-        showError(error);
-        return;
-    }
-    loadSchemas();
-    refreshSchemaList(-1);
-    refreshSourceLabel();
-    MessageBoxW(g_dialog, L"已移除导入的方案。若有方案正在使用，请重新选择并应用一个内置方案。",
-                L"星猫键道设置", MB_OK | MB_ICONINFORMATION);
+    if (!deployChangedSource(oldSource, oldSchema)) return;
+    MessageBoxW(g_dialog, L"已改回内置方案目录，部署完成。", L"星猫键道设置", MB_OK | MB_ICONINFORMATION);
 }
 
 void chooseStyle() {
