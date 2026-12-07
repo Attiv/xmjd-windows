@@ -7,6 +7,7 @@
 #include "../Native/Common/Pipe.h"
 #include "../Native/Common/PipeAccessPolicy.h"
 #include "../Native/Tip/ShiftTap.h"
+#include "../Native/Tip/DecimalPeriod.h"
 #include "../Native/Tip/CandidatePopup.h"
 #include "../Native/Tip/CandidateComposition.h"
 #include "../Native/Tip/CandidateRenderer.h"
@@ -813,6 +814,16 @@ int wmain(int argc, wchar_t** argv) {
     }
     if (argc == 2 && std::wstring_view(argv[1]) == L"--check-shift-tap") {
         return verifyShiftTap() ? 0 : 1;
+    }
+    if (argc == 2 && std::wstring_view(argv[1]) == L"--check-decimal-period") {
+        using namespace xmjd::tip;
+        const auto passes = [](std::uint32_t key, bool composing, bool modified, wchar_t preceding) {
+            return mayPassDecimalPeriod(key, composing, modified) && isDecimalDigit(preceding);
+        };
+        for (wchar_t digit = L'0'; digit <= L'9'; ++digit) if (!passes('.', false, false, digit)) return 1;
+        return !passes('.', false, false, L'\0') && !passes('.', false, false, L'中') &&
+               !passes('.', false, false, L' ') && !passes('.', true, false, L'1') &&
+               !passes('.', false, true, L'1') && !passes(',', false, false, L'1') ? 0 : 1;
     }
     if (argc == 2 && std::wstring_view(argv[1]) == L"--check-final-pipe-reply") {
         return verifyFinalPipeReply() ? 0 : 1;

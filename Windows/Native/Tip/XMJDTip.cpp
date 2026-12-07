@@ -22,6 +22,7 @@
 #include <utility>
 
 #include "Tip.h"
+#include "DecimalPeriod.h"
 #include "LangBarItem.h"
 #include <shellapi.h>
 
@@ -1002,22 +1003,27 @@ bool privateInputScope(ITfContext* context, TfEditCookie cookie, ITfRange* range
     return protect;
 }
 
-std::string textBeforeSelection(ITfContext* context, TfEditCookie cookie) {
+ULONG readBeforeCaret(ITfContext* context, TfEditCookie cookie, wchar_t* buffer, ULONG capacity) {
     TF_SELECTION selection{};
     ULONG fetched = 0;
     const auto selected = context->GetSelection(cookie, TF_DEFAULT_SELECTION, 1, &selection, &fetched);
     ComPtr<ITfRange> range;
     range.Attach(selection.range);
-    if (FAILED(selected) || !fetched || !range || privateInputScope(context, cookie, range.Get())) return {};
+    if (FAILED(selected) || !fetched || !range || privateInputScope(context, cookie, range.Get())) return 0;
     BOOL empty = FALSE;
-    if (FAILED(range->IsEmpty(cookie, &empty)) || !empty) return {};
-    if (FAILED(range->Collapse(cookie, TF_ANCHOR_START))) return {};
+    if (FAILED(range->IsEmpty(cookie, &empty)) || !empty) return 0;
+    if (FAILED(range->Collapse(cookie, TF_ANCHOR_START))) return 0;
     LONG shifted = 0;
-    if (FAILED(range->ShiftStart(cookie, -128, &shifted, nullptr)) || shifted >= 0 ||
-        privateInputScope(context, cookie, range.Get())) return {};
-    wchar_t buffer[128]{};
+    if (FAILED(range->ShiftStart(cookie, -static_cast<LONG>(capacity), &shifted, nullptr)) || shifted >= 0 ||
+        privateInputScope(context, cookie, range.Get())) return 0;
     ULONG length = 0;
-    if (FAILED(range->GetText(cookie, 0, buffer, ARRAYSIZE(buffer), &length)) || !length || length > ARRAYSIZE(buffer)) return {};
+    return SUCCEEDED(range->GetText(cookie, 0, buffer, capacity, &length)) && length <= capacity ? length : 0;
+}
+
+std::string textBeforeSelection(ITfContext* context, TfEditCookie cookie) {
+    wchar_t buffer[128]{};
+    const ULONG length = readBeforeCaret(context, cookie, buffer, ARRAYSIZE(buffer));
+    if (!length) return {};
     std::wstring_view text(buffer, length);
     if (text.front() >= 0xdc00 && text.front() <= 0xdfff) text.remove_prefix(1);
     std::size_t start = text.size();
@@ -1620,6 +1626,15 @@ HRESULT XMJDTip::process(EditSession* edit, TfEditCookie cookie) {
             edit->handled_ = applySnapshot(edit, cookie, response.snapshot);
             if (!edit->handled_) failEngineSession(edit, cookie);
             return edit->handled_ ? S_OK : E_FAIL;
+        }
+        // Idle digits go directly to the app for compatibility. Rime's Lua
+        // never saw those digits, so it cannot detect an ensuing decimal point.
+        // Inspect at most one actual character and leave the '.' to the app;
+        // neither text nor a synthetic digit is sent to the Rime process.
+        if (mayPassDecimalPeriod(edit->keycode_, composition_ != nullptr || !acknowledgedRaw_.empty(),
+                                 (edit->modifiers_ & ~kMaskLock) != 0)) {
+            wchar_t preceding = L'\0';
+            if (readBeforeCaret(context_, cookie, &preceding, 1) == 1 && isDecimalDigit(preceding)) return S_FALSE;
         }
         if (contextUnavailable_) {
             edit->consumed_ = composition_ != nullptr;

@@ -22,6 +22,7 @@
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -35,6 +36,7 @@
 #include "../Common/CandidateStyle.h"
 #include "../Common/CorrectionPreferences.h"
 #include "../Common/Pipe.h"
+#include "../Common/SchemeSource.h"
 #include "../Protocol/Protocol.h"
 
 using Microsoft::WRL::ComPtr;
@@ -42,6 +44,8 @@ using Microsoft::WRL::ComPtr;
 namespace {
 constexpr std::size_t kMaxSchemaBytes = 128 * 1024;
 constexpr DWORD kDeployTimeoutMs = 10 * 60 * 1000;
+constexpr std::string_view kDefaultSchemeUrl = "https://cnb.cool/xmjd6/xmjd6/-/releases";
+constexpr std::string_view kCnbPackagePrefix = "https://cnb.cool/xmjd6/xmjd6/-/releases/download/package-latest/";
 
 struct SchemaInfo {
     std::string id;
@@ -54,6 +58,7 @@ HWND g_dialog = nullptr;
 std::filesystem::path g_installDirectory;
 std::filesystem::path g_dataRoot;
 std::vector<SchemaInfo> g_schemas;
+bool g_externalSourceUnavailable = false;
 xmjd::CandidateStyleCatalog g_styles;
 std::vector<xmjd::CandidateStyle> g_styleList;
 bool g_busy = false;
@@ -312,8 +317,12 @@ bool loadSchemas() {
     g_schemas.clear();
     const std::string source = settingsValue("scheme_source");
     if (!source.empty()) {
-        scanDirectory(xmjd::win::widen(source), false, true);
-    } else {
+        if (const auto resolved = xmjd::win::resolveExternalSchemeSource(xmjd::win::widen(source), g_dataRoot)) {
+            scanDirectory(resolved->path, false, true);
+        }
+    }
+    g_externalSourceUnavailable = !source.empty() && g_schemas.empty();
+    if (source.empty() || g_externalSourceUnavailable) {
         scanDirectory(g_installDirectory / L"Resources" / L"Rime", false, false);
         scanDirectory(g_dataRoot / L"UserData" / L"Rime", true, true);
     }
@@ -439,13 +448,22 @@ bool markDeploymentPending(std::wstring& error) {
 }
 
 bool writeConfiguration(const std::string& selected, std::wstring& error) {
+    const auto source = settingsValue("scheme_source");
+    const bool useBundled = source.empty() || g_externalSourceUnavailable ||
+        !xmjd::win::resolveExternalSchemeSource(xmjd::win::widen(source), g_dataRoot);
+    if (!source.empty() && useBundled && !g_externalSourceUnavailable) loadSchemas();
     if (!validSchemaId(selected) ||
         std::none_of(g_schemas.begin(), g_schemas.end(), [&](const auto& schema) { return schema.id == selected; })) {
-        error = L"未知的输入方案。";
+        error = g_externalSourceUnavailable ? L"原方案来源不可用，请从内置方案列表重新选择。" : L"未知的输入方案。";
         return false;
     }
-    if (settingsValue("scheme_source").empty() && !writeBundledSchemaList(selected, error)) return false;
-    if (!updateSettings({{"schema", selected}})) {
+    if (useBundled && !writeBundledSchemaList(selected, error)) return false;
+    std::vector<std::pair<std::string, std::string>> updates{{"schema", selected}};
+    if (useBundled) {
+        updates.emplace_back("scheme_source", "");
+        updates.emplace_back("scheme_url", "");
+    }
+    if (!updateSettings(updates)) {
         error = L"无法写入设置文件：" + settingsPath().wstring();
         return false;
     }
@@ -624,21 +642,6 @@ bool ensureDeployed(std::wstring& error) {
 
 // MARK: - Scheme source
 
-bool isSubPath(const std::filesystem::path& parent, const std::filesystem::path& child) {
-    std::wstring parentText = parent.lexically_normal().wstring();
-    std::wstring childText = child.lexically_normal().wstring();
-    const auto lower = [](wchar_t character) { return static_cast<wchar_t>(towlower(character)); };
-    std::transform(parentText.begin(), parentText.end(), parentText.begin(), lower);
-    std::transform(childText.begin(), childText.end(), childText.begin(), lower);
-    while (!parentText.empty() && (parentText.back() == L'\\' || parentText.back() == L'/')) parentText.pop_back();
-    while (!childText.empty() && (childText.back() == L'\\' || childText.back() == L'/')) childText.pop_back();
-    if (parentText.empty() || childText.empty()) return false;
-    if (childText == parentText) return true;
-    return childText.size() > parentText.size() &&
-           childText.compare(0, parentText.size(), parentText) == 0 &&
-           (childText[parentText.size()] == L'\\' || childText[parentText.size()] == L'/');
-}
-
 std::wstring sanitizeFolderName(std::wstring name) {
     for (auto& character : name) {
         if (character == L'\\' || character == L'/' || character == L':' || character == L'*' ||
@@ -653,31 +656,19 @@ std::wstring sanitizeFolderName(std::wstring name) {
     return name;
 }
 
-bool setSchemeSource(const std::filesystem::path& source, std::wstring& error, std::size_t& schemas) {
+bool setSchemeSource(const std::filesystem::path& source, std::wstring& error, std::size_t& schemas,
+                     const std::string& onlineUrl = {}) {
     schemas = 0;
-    std::error_code ec;
-    const auto resolved = std::filesystem::canonical(source, ec);
-    if (ec || !std::filesystem::is_regular_file(resolved / L"default.yaml", ec)) {
-        error = L"请选择根层包含 default.yaml 和 *.schema.yaml 的 Rime 目录，而不是 build 子目录。";
+    const auto resolved = xmjd::win::resolveExternalSchemeSource(source, g_dataRoot);
+    if (!resolved) {
+        error = L"请选择运行目录之外、根层包含 default.yaml 和 *.schema.yaml 的 Rime 文件夹。不要选 build 子目录。";
         return false;
     }
-    const auto owned = std::filesystem::weakly_canonical(g_dataRoot, ec);
-    if (ec || isSubPath(owned, resolved) || isSubPath(resolved, owned)) {
-        error = L"方案来源必须和星猫的运行目录分开。";
-        return false;
-    }
-    for (std::filesystem::directory_iterator it(resolved, ec), end; it != end && !ec; it.increment(ec)) {
-        if (it->is_regular_file(ec) && endsWithSchemaYaml(it->path().filename().wstring())) ++schemas;
-        if (ec) break;
-    }
-    if (ec || !schemas) {
-        error = L"无法读取所选目录，或根层没有 .schema.yaml。";
-        return false;
-    }
-    if (!updateSettings({{"scheme_source", xmjd::win::narrow(resolved.wstring())}})) {
+    if (!updateSettings({{"scheme_source", xmjd::win::narrow(resolved->path.wstring())}, {"scheme_url", onlineUrl}})) {
         error = L"无法保存方案来源。";
         return false;
     }
+    schemas = resolved->schemaCount;
     return true;
 }
 
@@ -692,7 +683,7 @@ bool removeImportedSchemes(std::wstring& error) {
             return false;
         }
     }
-    if (!updateSettings({{"scheme_source", ""}, {"schema", "xmjd6"}})) {
+    if (!updateSettings({{"scheme_source", ""}, {"scheme_url", ""}, {"schema", "xmjd6"}})) {
         error = L"无法清除方案来源设置。";
         return false;
     }
@@ -705,17 +696,45 @@ std::wstring abbreviatePath(const std::wstring& path) {
     return L"…" + path.substr(path.size() - 66);
 }
 
+std::wstring cnbPackageName(std::string_view url) {
+    if (url.substr(0, kCnbPackagePrefix.size()) != kCnbPackagePrefix) return {};
+    url.remove_prefix(kCnbPackagePrefix.size());
+    std::string name;
+    const auto hex = [](char c) -> int {
+        if (c >= '0' && c <= '9') return c - '0';
+        if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+        if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+        return -1;
+    };
+    for (std::size_t i = 0; i < url.size(); ++i) {
+        if (url[i] != '%') { name.push_back(url[i]); continue; }
+        if (i + 2 >= url.size()) return {};
+        const int high = hex(url[i + 1]), low = hex(url[i + 2]);
+        if (high < 0 || low < 0) return {};
+        name.push_back(static_cast<char>((high << 4) | low));
+        i += 2;
+    }
+    if (name.find_first_of("/\\?#\r\n\t") != name.npos || name.find('\0') != name.npos || !xmjd::validUtf8(name)) return {};
+    return xmjd::win::widen(name);
+}
+
 void refreshSourceLabel() {
     if (!g_dialog) return;
     const std::string source = settingsValue("scheme_source");
     std::wstring text;
     if (source.empty()) {
-        text = L"引擎使用：内置方案（程序目录 Resources\\Rime）";
+        text = L"当前：内置 · 顶功608";
+    } else if (g_externalSourceUnavailable) {
+        text = L"当前：内置 · 原来源不可用";
+    } else if (const auto url = settingsValue("scheme_url"); !url.empty()) {
+        const auto package = cnbPackageName(url);
+        text = url == kDefaultSchemeUrl ? L"当前：CNB · xmjd6.zip" : !package.empty() ?
+            L"当前：CNB · " + package : L"当前：在线 · " + abbreviatePath(xmjd::win::widen(url));
     } else {
         text = L"引擎使用：" + abbreviatePath(xmjd::win::widen(source));
         std::error_code ec;
         if (!std::filesystem::is_directory(xmjd::win::widen(source), ec)) {
-            text += L"（目录已不存在，已回退到内置方案）";
+            text += L"（目录不存在，请重新选择来源）";
         } else {
             text += L"；该目录只读，星猫不写入";
         }
@@ -1076,6 +1095,10 @@ void refreshStatus() {
     std::wstring detail;
     const HostState state = queryHealth(detail);
     if (state == HostState::Ready) {
+        if (g_externalSourceUnavailable) {
+            setStatus(L"引擎已就绪：原方案来源不可用，正在使用内置方案。");
+            return;
+        }
         const std::string selected = readSelectedSchema();
         const std::wstring name = selected.empty() ? L"星猫键道" : selectedSchemaName(selected);
         setStatus(L"引擎状态：已就绪，当前方案：" + name);
@@ -1117,6 +1140,8 @@ void applySelection() {
     const std::string schema = g_schemas[static_cast<std::size_t>(index)].id;
     std::wstring error;
     if (!writeConfiguration(schema, error)) {
+        refreshSchemaList(-1);
+        refreshSourceLabel();
         showError(error);
         return;
     }
@@ -1129,6 +1154,9 @@ void applySelection() {
         showError(error);
         return;
     }
+    loadSchemas();
+    refreshSchemaList(-1);
+    refreshSourceLabel();
     setBusy(false);
     refreshStatus();
     MessageBoxW(g_dialog, L"方案已应用并完成部署。\n\n请回到目标应用重新输入；如果仍显示旧方案，切换一次窗口或输入法再试。",
@@ -1138,6 +1166,17 @@ void applySelection() {
 void redeployOnly() {
     if (g_busy) return;
     std::wstring error;
+    const auto source = settingsValue("scheme_source");
+    if (!source.empty() && (g_externalSourceUnavailable ||
+        !xmjd::win::resolveExternalSchemeSource(xmjd::win::widen(source), g_dataRoot))) {
+        if (!updateSettings({{"scheme_source", ""}, {"scheme_url", ""}})) {
+            showError(L"无法保存内置方案设置。");
+            return;
+        }
+        loadSchemas();
+        refreshSchemaList(-1);
+        refreshSourceLabel();
+    }
     if (!markDeploymentPending(error)) {
         showError(error);
         return;
@@ -1167,7 +1206,8 @@ void startEngine() {
     }
 }
 
-bool deployChangedSource(const std::string& previousSource, const std::string& previousSchema) {
+bool deployChangedSource(const std::string& previousSource, const std::string& previousSchema,
+                         const std::string& previousUrl, const std::function<bool()>& restoreFiles = {}) {
     setBusy(true);
     setStatus(L"正在验证并部署方案来源，请稍候…");
     UpdateWindow(g_dialog);
@@ -1177,8 +1217,11 @@ bool deployChangedSource(const std::string& previousSource, const std::string& p
     const bool applied = markDeploymentPending(error) && ensureDeployed(error);
     if (!applied) {
         std::wstring recoveryError;
-        const bool restored = updateSettings({{"scheme_source", previousSource}, {"schema", previousSchema}});
-        if (restored && markDeploymentPending(recoveryError) && ensureDeployed(recoveryError)) {
+        const bool filesRestored = !restoreFiles || restoreFiles();
+        const bool restored = updateSettings({{"scheme_source", previousSource}, {"schema", previousSchema},
+                                               {"scheme_url", previousUrl}});
+        if (!filesRestored) recoveryError = L"无法还原上一个在线方案目录。";
+        if (filesRestored && restored && markDeploymentPending(recoveryError) && ensureDeployed(recoveryError)) {
             error += L"\n\n已恢复上一个方案来源和输入引擎。";
             appendLog(L"previous scheme source restored");
         } else {
@@ -1202,6 +1245,7 @@ void chooseSchemeSource() {
     if (!folder) return;
     const auto oldSource = settingsValue("scheme_source");
     const auto oldSchema = settingsValue("schema");
+    const auto oldUrl = settingsValue("scheme_url");
     std::size_t schemas = 0;
     std::wstring error;
     if (!setSchemeSource(*folder, error, schemas)) {
@@ -1217,7 +1261,7 @@ void chooseSchemeSource() {
         return;
     }
     appendLog(L"scheme source requested: " + resolved + L"，方案 " + std::to_wstring(schemas));
-    if (!deployChangedSource(oldSource, oldSchema)) {
+    if (!deployChangedSource(oldSource, oldSchema, oldUrl)) {
         appendLog(L"scheme source rejected: " + resolved);
         return;
     }
@@ -1244,7 +1288,7 @@ void openSchemeSource() {
 }
 
 void removeSchemeSource() {
-    if (g_busy) return;
+    if (g_busy || settingsValue("scheme_source").empty()) return;
     if (MessageBoxW(g_dialog,
                     L"改回内置方案目录？\n\n你选的那个目录不会被改动或删除；"
                     L"用户词库和皮肤设置都保留。引擎会重新部署内置方案。",
@@ -1253,12 +1297,501 @@ void removeSchemeSource() {
     }
     const auto oldSource = settingsValue("scheme_source");
     const auto oldSchema = settingsValue("schema");
-    if (!updateSettings({{"scheme_source", ""}, {"schema", "xmjd6"}})) {
+    const auto oldUrl = settingsValue("scheme_url");
+    if (!updateSettings({{"scheme_source", ""}, {"scheme_url", ""}, {"schema", "xmjd6"}})) {
         showError(L"无法保存内置方案设置。");
         return;
     }
-    if (!deployChangedSource(oldSource, oldSchema)) return;
+    if (!deployChangedSource(oldSource, oldSchema, oldUrl)) return;
     MessageBoxW(g_dialog, L"已改回内置方案目录，部署完成。", L"星猫键道设置", MB_OK | MB_ICONINFORMATION);
+}
+
+constexpr std::size_t kMaxOnlineSources = 24;
+constexpr std::size_t kMaxSourceUrl = 2048;
+
+std::string cleanOnlineUrl(std::string url) {
+    url = trimAscii(url);
+    if (url == std::string(kDefaultSchemeUrl) + "/") return std::string(kDefaultSchemeUrl);
+    if (url.size() <= 8 || url.size() > kMaxSourceUrl || url.compare(0, 8, "https://") != 0 ||
+        !xmjd::validUtf8(url) || std::any_of(url.begin(), url.end(), [](unsigned char c) {
+            return c <= 32 || c == 127 || c == '\\' || c == '"' || c == '#';
+        })) return {};
+    const auto authority = std::string_view(url).substr(8, url.find_first_of("/?", 8) - 8);
+    if (authority.empty() || authority.find('@') != std::string_view::npos) return {};
+    return url;
+}
+
+std::filesystem::path onlineLinksPath() { return g_dataRoot / L"scheme-links.txt"; }
+
+std::vector<std::string> onlineLinks() {
+    std::vector<std::string> lines, links;
+    if (const auto saved = readFile(onlineLinksPath(), 64 * 1024)) splitLines(*saved, lines);
+    for (auto& line : lines) {
+        auto url = cleanOnlineUrl(std::move(line));
+        if (!url.empty() && url != kDefaultSchemeUrl && std::find(links.begin(), links.end(), url) == links.end()) {
+            links.push_back(std::move(url));
+            if (links.size() == kMaxOnlineSources) break;
+        }
+    }
+    return links;
+}
+
+std::filesystem::path onlineSourcesRoot() { return g_dataRoot.parent_path() / L"XMJD-SchemeSources"; }
+
+std::filesystem::path onlineSourceCache(std::string_view url) {
+    std::uint64_t hash = 14695981039346656037ull;
+    for (unsigned char byte : url) { hash ^= byte; hash *= 1099511628211ull; }
+    return onlineSourcesRoot() / (L"source-" + std::to_wstring(hash));
+}
+
+bool ordinaryDirectory(const std::filesystem::path& path) {
+    const DWORD flags = GetFileAttributesW(path.c_str());
+    return flags != INVALID_FILE_ATTRIBUTES && (flags & FILE_ATTRIBUTE_DIRECTORY) && !(flags & FILE_ATTRIBUTE_REPARSE_POINT);
+}
+
+std::string cachedSchemeHash(const std::filesystem::path& cache) {
+    if (!ordinaryDirectory(cache / L"Rime")) return {};
+    return readFile(cache / L"archive.sha256", 64).value_or("");
+}
+
+std::wstring showOnlineName(const std::string& url) {
+    return url == kDefaultSchemeUrl ? L"CNB · 星猫键道6" : abbreviatePath(xmjd::win::widen(url));
+}
+
+bool runSchemeFetch(const std::filesystem::path& job, std::wstring& error, bool listCnb = false) {
+    wchar_t system[MAX_PATH]{};
+    const UINT count = GetSystemDirectoryW(system, static_cast<UINT>(std::size(system)));
+    if (count == 0 || count >= std::size(system)) return false;
+    const auto exe = std::filesystem::path(system) / L"WindowsPowerShell/v1.0/powershell.exe";
+    const auto script = g_installDirectory / L"scripts/fetch-scheme.ps1";
+    std::wstring command = L"\"" + exe.wstring() + L"\" -NoLogo -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"" +
+        script.wstring() + L"\" -JobDirectory \"" + job.wstring() + L"\"";
+    if (listCnb) command += L" -ListCnbAssets";
+    STARTUPINFOW startup{sizeof(startup)};
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(exe.c_str(), command.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                        nullptr, nullptr, &startup, &process)) return false;
+    CloseHandle(process.hThread);
+    const auto deadline = GetTickCount64() + 180000;
+    DWORD wait = WAIT_TIMEOUT;
+    while ((wait = WaitForSingleObject(process.hProcess, 50)) == WAIT_TIMEOUT && GetTickCount64() < deadline) pumpMessages();
+    DWORD code = 1;
+    if (wait == WAIT_OBJECT_0) {
+        GetExitCodeProcess(process.hProcess, &code);
+    } else {
+        TerminateProcess(process.hProcess, ERROR_TIMEOUT);
+        WaitForSingleObject(process.hProcess, 5000);
+        error = L"下载或解包超时。";
+    }
+    CloseHandle(process.hProcess);
+    if (code) {
+        if (const auto detail = readFile(job / L"error.txt", 4096)) error = xmjd::win::widen(*detail);
+        return false;
+    }
+    return true;
+}
+
+struct SchemeFetchJob {
+    std::filesystem::path directory;
+    ~SchemeFetchJob() { if (!directory.empty()) { std::error_code ec; std::filesystem::remove_all(directory, ec); } }
+    bool create(std::wstring_view prefix) {
+        std::error_code ec;
+        const auto parent = onlineSourcesRoot();
+        std::filesystem::create_directories(parent, ec);
+        if (ec || !ordinaryDirectory(parent)) return false;
+        const auto path = parent / (std::wstring(prefix) + std::to_wstring(GetCurrentProcessId()) + L"-" + std::to_wstring(GetTickCount64()));
+        if (!std::filesystem::create_directory(path, ec)) return false;
+        directory = path;
+        return true;
+    }
+};
+
+void useOnlineSource(const std::string& url, bool checkUpdate) {
+    const auto cache = onlineSourceCache(url);
+    const auto source = cache / L"Rime";
+    const auto prior = cache / L"Previous";
+    const auto owner = cache / L"source-url.txt";
+    const auto previousSource = settingsValue("scheme_source");
+    const auto previousSchema = settingsValue("schema");
+    const auto previousUrl = settingsValue("scheme_url");
+    std::error_code ec;
+    std::filesystem::create_directories(onlineSourcesRoot(), ec);
+    if (ec || !ordinaryDirectory(onlineSourcesRoot())) { showError(L"无法创建在线方案缓存目录。"); return; }
+    const bool createdCache = std::filesystem::create_directory(cache, ec);
+    if (ec || !ordinaryDirectory(cache) ||
+        (createdCache ? !writeFileAtomic(owner, url) : readFile(owner, kMaxSourceUrl).value_or("") != url)) {
+        showError(L"无法使用该链接的缓存目录。"); return;
+    }
+    // A previous snapshot is retained until the replacement has deployed.
+    if (ordinaryDirectory(prior)) {
+        const auto unused = cache / L"Interrupted";
+        if (ordinaryDirectory(source)) {
+            std::filesystem::remove_all(unused, ec);
+            if (!ec) std::filesystem::rename(source, unused, ec);
+        }
+        if (!ec) std::filesystem::rename(prior, source, ec);
+        if (ec) { showError(L"无法恢复上次中断的在线方案缓存。"); return; }
+    }
+    const auto cached = cachedSchemeHash(cache);
+    std::wstring error;
+    std::size_t count = 0;
+    if (!checkUpdate && !cached.empty()) {
+        if (url == previousUrl) return;
+        if (!setSchemeSource(source, error, count, url)) { showError(error); return; }
+        deployChangedSource(previousSource, previousSchema, previousUrl);
+        return;
+    }
+    if (cached.empty() && MessageBoxW(g_dialog,
+        L"在线 Rime 方案可以包含 Lua 脚本。请只从信任的发布者下载。\n\n要检查这个链接吗？",
+        L"使用在线方案", MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2) != IDYES) return;
+
+    SchemeFetchJob job;
+    if (!job.create(L"work-")) { showError(L"无法创建下载的暂存目录。"); return; }
+    const auto& temp = job.directory;
+    if (!writeFile(temp / L"source-url.txt", url) || (!cached.empty() && !writeFile(temp / L"current.sha256", cached))) {
+        showError(L"无法暂存在线方案设置。"); return;
+    }
+    setBusy(true);
+    setStatus(L"正在检查在线方案，仍可在其他应用打字…");
+    UpdateWindow(g_dialog);
+    const bool downloaded = runSchemeFetch(temp, error);
+    setBusy(false);
+    refreshStatus();
+    if (!downloaded) {
+        showError(L"无法检查链接。没有更改当前方案。\n\n" + error);
+        return;
+    }
+    const auto hash = readFile(temp / L"result.sha256", 64).value_or("");
+    if (hash.size() != 64 || !std::all_of(hash.begin(), hash.end(), [](unsigned char c){ return std::isxdigit(c) != 0; })) {
+        showError(L"下载的方案缺少有效版本校验值。"); return;
+    }
+    if (hash == cached) {
+        MessageBoxW(g_dialog, L"本机缓存已是链接当前提供的版本。", L"检查更新", MB_OK | MB_ICONINFORMATION);
+        return;
+    }
+    if ((checkUpdate || !cached.empty()) && MessageBoxW(g_dialog,
+        cached.empty() ? L"这条链接有可用的方案。要下载并使用吗？" : L"链接提供了新版方案。要更新并使用吗？",
+        L"检查更新", MB_YESNO | MB_ICONINFORMATION | MB_DEFBUTTON2) != IDYES) return;
+
+    const bool hadSource = ordinaryDirectory(source);
+    if (hadSource) std::filesystem::rename(source, prior, ec);
+    if (ec) { showError(L"无法备份在线方案旧版本。"); return; }
+    const auto payload = temp / L"payload";
+    std::filesystem::rename(payload, source, ec);
+    if (ec) {
+        if (hadSource) std::filesystem::rename(prior, source, ec);
+        showError(L"无法保存下载的新版本。"); return;
+    }
+    const auto rollback = [&] {
+        std::error_code restore;
+        std::filesystem::rename(source, payload, restore);
+        if (!restore && hadSource) std::filesystem::rename(prior, source, restore);
+        return !restore;
+    };
+    if (!setSchemeSource(source, error, count, url)) {
+        rollback();
+        showError(error);
+        return;
+    }
+    if (!deployChangedSource(previousSource, previousSchema, previousUrl, rollback)) return;
+    if (writeFileAtomic(cache / L"archive.sha256", hash) && hadSource) std::filesystem::remove_all(prior, ec);
+    MessageBoxW(g_dialog, L"在线方案已部署完成。", L"方案来源", MB_OK | MB_ICONINFORMATION);
+}
+
+struct CnbPackage {
+    std::wstring name;
+    std::string url;
+    bool rime = true;
+};
+
+std::vector<CnbPackage> parseCnbPackages(const std::string& catalog) {
+    std::vector<std::string> lines;
+    splitLines(catalog, lines);
+    std::vector<CnbPackage> result;
+    for (const auto& line : lines) {
+        const auto tab = line.find('\t');
+        if (tab == line.npos) continue;
+        const auto url = cleanOnlineUrl(line.substr(tab + 1));
+        const auto name = cnbPackageName(url);
+        if (name.empty() || name != xmjd::win::widen(line.substr(0, tab))) continue;
+        const auto lower = [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); };
+        std::wstring kind = name;
+        std::transform(kind.begin(), kind.end(), kind.begin(), lower);
+        if (kind.size() <= 4 || kind.compare(kind.size() - 4, 4, L".zip") != 0 ||
+            std::any_of(result.begin(), result.end(), [&](const auto& item) { return item.url == url; })) continue;
+        result.push_back({name, url, kind.rfind(L"yong-", 0) != 0 && kind.rfind(L"rabbit-", 0) != 0});
+        if (result.size() >= 40) break;
+    }
+    return result;
+}
+
+std::string cnbSourceKey(const CnbPackage& item) {
+    // Keep the original cache and learned words for existing xmjd6.zip users.
+    if (item.url == std::string(kCnbPackagePrefix) + "xmjd6.zip") return std::string(kDefaultSchemeUrl);
+    return item.url;
+}
+
+struct CnbPackagePicker {
+    std::vector<CnbPackage> packages;
+    std::string active;
+    std::string selected;
+    bool cached = false;
+    bool checkUpdate = false;
+    bool selfTest = false;
+};
+
+const CnbPackage* currentCnbPackage(HWND dialog, const CnbPackagePicker& picker) {
+    const auto index = SendDlgItemMessageW(dialog, IDC_CNB_ZIP_LIST, LB_GETCURSEL, 0, 0);
+    if (index < 0 || static_cast<std::size_t>(index) >= picker.packages.size()) return nullptr;
+    return &picker.packages[static_cast<std::size_t>(index)];
+}
+
+void refreshCnbActions(HWND dialog, const CnbPackagePicker& picker) {
+    const auto* item = currentCnbPackage(dialog, picker);
+    const bool usable = item && item->rime;
+    EnableWindow(GetDlgItem(dialog, IDOK), usable);
+    EnableWindow(GetDlgItem(dialog, IDC_CNB_ZIP_UPDATE), usable && !picker.cached);
+    const wchar_t* explanation = !item ? L"请先选择附件。" : !usable ?
+        L"这是其他输入法的专用包，不能作为 Rime 方案部署。" : picker.cached ?
+        L"联网失败，正在显示上次的列表。已下载的版本仍可使用。" :
+        L"使用时只下载所选的 Rime ZIP；可单独检查这份附件的更新。";
+    SetDlgItemTextW(dialog, IDC_CNB_ZIP_DETAIL, explanation);
+}
+
+INT_PTR CALLBACK cnbPackageProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_INITDIALOG) {
+        auto* picker = reinterpret_cast<CnbPackagePicker*>(lParam);
+        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+        int selected = -1;
+        for (const auto& entry : picker->packages) {
+            const bool active = !picker->active.empty() && (entry.url == picker->active || cnbSourceKey(entry) == picker->active);
+            std::wstring label = entry.name;
+            if (!entry.rime) label += L" · 其他输入法";
+            if (active) label += L" （正在使用）";
+            const auto index = SendDlgItemMessageW(dialog, IDC_CNB_ZIP_LIST, LB_ADDSTRING, 0,
+                                                   reinterpret_cast<LPARAM>(label.c_str()));
+            if (active || (selected < 0 && entry.rime)) selected = static_cast<int>(index);
+        }
+        if (selected >= 0) SendDlgItemMessageW(dialog, IDC_CNB_ZIP_LIST, LB_SETCURSEL, selected, 0);
+        refreshCnbActions(dialog, *picker);
+        if (picker->selfTest) PostMessageW(dialog, WM_APP + 43, 0, 0);
+        return TRUE;
+    }
+    auto* picker = reinterpret_cast<CnbPackagePicker*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (!picker) return FALSE;
+    if (message == WM_APP + 43 && picker->selfTest) {
+        const auto list = GetDlgItem(dialog, IDC_CNB_ZIP_LIST);
+        const bool count = SendMessageW(list, LB_GETCOUNT, 0, 0) == 3;
+        SendMessageW(list, LB_SETCURSEL, 2, 0);
+        refreshCnbActions(dialog, *picker);
+        const bool unsupported = !IsWindowEnabled(GetDlgItem(dialog, IDOK)) && !IsWindowEnabled(GetDlgItem(dialog, IDC_CNB_ZIP_UPDATE));
+        SendMessageW(list, LB_SETCURSEL, 1, 0);
+        refreshCnbActions(dialog, *picker);
+        EndDialog(dialog, count && unsupported && IsWindowEnabled(GetDlgItem(dialog, IDOK)) ? IDOK : IDCANCEL);
+        return TRUE;
+    }
+    if (message != WM_COMMAND) return FALSE;
+    const auto command = LOWORD(wParam);
+    if (command == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
+    if (command == IDC_CNB_ZIP_LIST && HIWORD(wParam) != LBN_DBLCLK) {
+        refreshCnbActions(dialog, *picker);
+        return TRUE;
+    }
+    if (command == IDOK || command == IDC_CNB_ZIP_UPDATE || command == IDC_CNB_ZIP_LIST) {
+        const auto* item = currentCnbPackage(dialog, *picker);
+        if (!item || !item->rime || (picker->cached && command == IDC_CNB_ZIP_UPDATE)) return TRUE;
+        picker->selected = item->url == picker->active ? item->url : cnbSourceKey(*item);
+        picker->checkUpdate = command == IDC_CNB_ZIP_UPDATE;
+        EndDialog(dialog, IDOK);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+void showCnbPackages() {
+    SchemeFetchJob job;
+    if (!job.create(L"cnb-catalog-")) { showError(L"无法创建 CNB 列表的暂存目录。"); return; }
+    const auto lastPath = g_dataRoot / L"cnb-assets.txt";
+    std::wstring error;
+    setBusy(true);
+    setStatus(L"正在读取 CNB 发布附件，不会切换当前方案…");
+    UpdateWindow(g_dialog);
+    const bool fetched = runSchemeFetch(job.directory, error, true);
+    setBusy(false);
+    refreshStatus();
+    CnbPackagePicker picker;
+    if (fetched) {
+        const auto catalog = readFile(job.directory / L"cnb-assets.txt", 64 * 1024).value_or("");
+        picker.packages = parseCnbPackages(catalog);
+        if (!picker.packages.empty()) writeFileAtomic(lastPath, catalog);
+    }
+    if (picker.packages.empty()) {
+        picker.cached = true;
+        picker.packages = parseCnbPackages(readFile(lastPath, 64 * 1024).value_or(""));
+    }
+    if (picker.packages.empty()) { showError(L"无法读取 CNB 的 ZIP 附件。没有切换当前方案。\n\n" + error); return; }
+    picker.active = settingsValue("scheme_url");
+    if (DialogBoxParamW(g_instance, MAKEINTRESOURCEW(IDD_CNB_PACKAGES), g_dialog, cnbPackageProc,
+                        reinterpret_cast<LPARAM>(&picker)) == IDOK && !picker.selected.empty()) {
+        useOnlineSource(picker.selected, picker.checkUpdate);
+    }
+}
+
+struct SourceListDialog {
+    std::vector<std::string> custom;
+    std::vector<std::string> rows;
+    std::string activeUrl;
+    std::string chosenUrl;
+    bool local = false;
+    bool useBuiltIn = false;
+    bool checkUpdate = false;
+    bool selfTest = false;
+    std::filesystem::path screenshot;
+};
+
+constexpr std::string_view kLocalSourceRow = ":local:";
+bool captureSelfTest(HWND dialog, const std::filesystem::path& path, bool directPrint);
+
+void refreshSourceButtons(HWND dialog, const SourceListDialog& data) {
+    const auto index = SendDlgItemMessageW(dialog, IDC_SOURCE_LIST, LB_GETCURSEL, 0, 0);
+    if (index < 0 || static_cast<std::size_t>(index) >= data.rows.size()) return;
+    const auto& row = data.rows[static_cast<std::size_t>(index)];
+    const bool online = !row.empty() && row != kLocalSourceRow;
+    const bool cnb = row == kDefaultSchemeUrl;
+    EnableWindow(GetDlgItem(dialog, IDC_SOURCE_UPDATE), online && !cnb);
+    EnableWindow(GetDlgItem(dialog, IDC_SOURCE_DELETE), online && row != kDefaultSchemeUrl && row != data.activeUrl);
+    EnableWindow(GetDlgItem(dialog, IDOK), row != kLocalSourceRow);
+    SetDlgItemTextW(dialog, IDOK, cnb ? L"查看 ZIP…" : L"使用所选");
+    const std::wstring detail = cnb ? L"点“查看 ZIP…”列出发布附件，再选顶功或非顶等版本。" : online ? xmjd::win::widen(row) :
+        row.empty() ? L"随程序安装，不联网也能使用。" : L"当前选用的本地方案目录。";
+    SetDlgItemTextW(dialog, IDC_SOURCE_DESCRIPTION, detail.c_str());
+}
+
+void fillSourceList(HWND dialog, SourceListDialog& data, std::string_view selected) {
+    data.rows = {"", std::string(kDefaultSchemeUrl)};
+    if (data.local) data.rows.emplace_back(kLocalSourceRow);
+    data.rows.insert(data.rows.end(), data.custom.begin(), data.custom.end());
+    SendDlgItemMessageW(dialog, IDC_SOURCE_LIST, LB_RESETCONTENT, 0, 0);
+    std::size_t index = 0;
+    for (std::size_t i = 0; i < data.rows.size(); ++i) {
+        const auto& row = data.rows[i];
+        std::wstring label = row.empty() ? L"内置 · 顶功608" : row == kLocalSourceRow ? L"本地目录" : showOnlineName(row);
+        if (row == data.activeUrl) label += L" （正在使用）";
+        SendDlgItemMessageW(dialog, IDC_SOURCE_LIST, LB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label.c_str()));
+        if (row == selected) index = i;
+    }
+    SendDlgItemMessageW(dialog, IDC_SOURCE_LIST, LB_SETCURSEL, index, 0);
+    refreshSourceButtons(dialog, data);
+}
+
+INT_PTR CALLBACK sourceListProc(HWND dialog, UINT message, WPARAM wParam, LPARAM lParam) {
+    if (message == WM_INITDIALOG) {
+        auto* data = reinterpret_cast<SourceListDialog*>(lParam);
+        SetWindowLongPtrW(dialog, DWLP_USER, lParam);
+        SendDlgItemMessageW(dialog, IDC_SOURCE_URL, EM_SETLIMITTEXT, kMaxSourceUrl, 0);
+        SendDlgItemMessageW(dialog, IDC_SOURCE_URL, EM_SETCUEBANNER, FALSE,
+                            reinterpret_cast<LPARAM>(L"https://…"));
+        fillSourceList(dialog, *data, data->activeUrl);
+        if (data->selfTest) PostMessageW(dialog, WM_APP + 42, 0, 0);
+        return TRUE;
+    }
+    if (message == WM_APP + 42) {
+        auto& data = *reinterpret_cast<SourceListDialog*>(GetWindowLongPtrW(dialog, DWLP_USER));
+        if (!data.selfTest) return FALSE;
+        const auto list = GetDlgItem(dialog, IDC_SOURCE_LIST);
+        const bool defaults = SendMessageW(list, LB_GETCOUNT, 0, 0) == 2 &&
+            SendMessageW(list, LB_GETCURSEL, 0, 0) == 0 && !IsWindowEnabled(GetDlgItem(dialog, IDC_SOURCE_UPDATE));
+        SendMessageW(list, LB_SETCURSEL, 1, 0);
+        refreshSourceButtons(dialog, data);
+        const bool cn = IsWindowEnabled(GetDlgItem(dialog, IDOK)) && !IsWindowEnabled(GetDlgItem(dialog, IDC_SOURCE_UPDATE)) &&
+            !IsWindowEnabled(GetDlgItem(dialog, IDC_SOURCE_DELETE));
+        const auto sample = cleanOnlineUrl("https://github.com/hugh7007/xmjd6-rere");
+        data.custom = {sample};
+        fillSourceList(dialog, data, sample);
+        const bool added = !sample.empty() && cleanOnlineUrl("http://example.test/test.zip").empty() &&
+            SendMessageW(list, LB_GETCOUNT, 0, 0) == 3 && SendMessageW(list, LB_GETCURSEL, 0, 0) == 2 &&
+            IsWindowEnabled(GetDlgItem(dialog, IDC_SOURCE_UPDATE)) && IsWindowEnabled(GetDlgItem(dialog, IDC_SOURCE_DELETE));
+        const bool rendered = data.screenshot.empty() || captureSelfTest(dialog, data.screenshot, true);
+        EndDialog(dialog, defaults && cn && added && rendered ? IDOK : IDCANCEL);
+        return TRUE;
+    }
+    if (message != WM_COMMAND) return FALSE;
+    const auto dataPtr = reinterpret_cast<SourceListDialog*>(GetWindowLongPtrW(dialog, DWLP_USER));
+    if (!dataPtr) return FALSE;
+    auto& data = *dataPtr;
+    int command = LOWORD(wParam);
+    if (command == IDOK && GetFocus() == GetDlgItem(dialog, IDC_SOURCE_URL)) command = IDC_SOURCE_ADD;
+    if (command == IDCANCEL) { EndDialog(dialog, IDCANCEL); return TRUE; }
+    if (command == IDC_SOURCE_ADD) {
+        wchar_t entry[kMaxSourceUrl + 1]{};
+        GetDlgItemTextW(dialog, IDC_SOURCE_URL, entry, static_cast<int>(std::size(entry)));
+        const auto url = cleanOnlineUrl(xmjd::win::narrow(entry));
+        if (url.empty()) {
+            MessageBoxW(dialog, L"请输入公开的 HTTPS 仓库、发布页或 ZIP 链接。", L"添加链接", MB_OK | MB_ICONWARNING);
+            SetFocus(GetDlgItem(dialog, IDC_SOURCE_URL));
+            return TRUE;
+        }
+        if (std::find(data.rows.begin(), data.rows.end(), url) == data.rows.end()) {
+            auto next = data.custom;
+            next.push_back(url);
+            if (next.size() > kMaxOnlineSources || !writeFileAtomic(onlineLinksPath(), joinLines(next))) {
+                MessageBoxW(dialog, L"无法保存链接，请检查空间或移除不用的链接。", L"添加链接", MB_OK | MB_ICONWARNING);
+                return TRUE;
+            }
+            data.custom = std::move(next);
+        }
+        SetDlgItemTextW(dialog, IDC_SOURCE_URL, L"");
+        fillSourceList(dialog, data, url);
+        SetFocus(GetDlgItem(dialog, IDC_SOURCE_LIST));
+        return TRUE;
+    }
+    if (command == IDC_SOURCE_LIST && HIWORD(wParam) != LBN_DBLCLK) {
+        refreshSourceButtons(dialog, data);
+        return TRUE;
+    }
+    const auto index = SendDlgItemMessageW(dialog, IDC_SOURCE_LIST, LB_GETCURSEL, 0, 0);
+    if (index < 0 || static_cast<std::size_t>(index) >= data.rows.size()) return FALSE;
+    const auto& row = data.rows[static_cast<std::size_t>(index)];
+    if (command == IDC_SOURCE_DELETE) {
+        if (row == data.activeUrl) return TRUE;
+        auto next = data.custom;
+        const auto item = std::find(next.begin(), next.end(), row);
+        if (item == next.end()) return TRUE;
+        next.erase(item);
+        if (!writeFileAtomic(onlineLinksPath(), joinLines(next))) {
+            MessageBoxW(dialog, L"未能保存方案来源列表。", L"移除链接", MB_OK | MB_ICONWARNING);
+            return TRUE;
+        }
+        data.custom = std::move(next);
+        fillSourceList(dialog, data, data.activeUrl);
+        return TRUE;
+    }
+    if (command == IDOK || command == IDC_SOURCE_UPDATE || command == IDC_SOURCE_LIST) {
+        if (row == kLocalSourceRow || ((row.empty() || row == kDefaultSchemeUrl) && command == IDC_SOURCE_UPDATE)) return TRUE;
+        data.useBuiltIn = row.empty();
+        data.checkUpdate = command == IDC_SOURCE_UPDATE;
+        data.chosenUrl = row;
+        EndDialog(dialog, IDOK);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+void showSchemeSources() {
+    if (g_busy) return;
+    SourceListDialog data;
+    data.custom = onlineLinks();
+    if (!g_externalSourceUnavailable) {
+        data.activeUrl = settingsValue("scheme_url");
+        if (!cnbPackageName(data.activeUrl).empty()) data.activeUrl = kDefaultSchemeUrl;
+    }
+    data.local = !g_externalSourceUnavailable && data.activeUrl.empty() && !settingsValue("scheme_source").empty();
+    if (data.local) data.activeUrl = kLocalSourceRow;
+    if (DialogBoxParamW(g_instance, MAKEINTRESOURCEW(IDD_SCHEME_SOURCES), g_dialog, sourceListProc,
+                        reinterpret_cast<LPARAM>(&data)) != IDOK) return;
+    if (data.useBuiltIn) removeSchemeSource();
+    else if (data.chosenUrl == kDefaultSchemeUrl) showCnbPackages();
+    else useOnlineSource(data.chosenUrl, data.checkUpdate);
 }
 
 void chooseStyle() {
@@ -1780,7 +2313,7 @@ INT_PTR CALLBACK settingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
         case IDC_START_HOST: startEngine(); return TRUE;
         case IDC_CHOOSE_SOURCE: chooseSchemeSource(); return TRUE;
         case IDC_OPEN_SOURCE: openSchemeSource(); return TRUE;
-        case IDC_REMOVE_SOURCE: removeSchemeSource(); return TRUE;
+        case IDC_REMOVE_SOURCE: showSchemeSources(); return TRUE;
         case IDC_IMPORT_STYLE: importStyle(); return TRUE;
         case IDC_EXPORT_STYLE: exportStyle(); return TRUE;
         case IDC_OPEN_STYLES: openPath(xmjd::candidateStyleDirectory(g_dataRoot)); return TRUE;
@@ -1830,12 +2363,12 @@ INT_PTR CALLBACK settingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
         case IDC_OPEN_LANGUAGE:
             ShellExecuteW(nullptr, L"open", L"ms-settings:regionlanguage", nullptr, nullptr, SW_SHOWNORMAL);
             return TRUE;
-        case IDCANCEL: EndDialog(dialog, 0); return TRUE;
+        case IDCANCEL: if (!g_busy) EndDialog(dialog, 0); return TRUE;
         default: break;
         }
         return FALSE;
     case WM_CLOSE:
-        EndDialog(dialog, 0);
+        if (!g_busy) EndDialog(dialog, 0);
         return TRUE;
     default:
         return FALSE;
@@ -1851,6 +2384,29 @@ int runCheck() {
     }
     const auto styles = xmjd::loadCandidateStyleCatalog(g_dataRoot);
     if (!xmjd::validCandidateStyle(styles.active)) return 4;
+    return 0;
+}
+
+int runSourceRecoveryCheck() {
+    std::error_code ec;
+    const auto base = std::filesystem::temp_directory_path(ec);
+    if (ec) return 2;
+    const auto root = base / (L"XMJD-source-recovery-" + std::to_wstring(GetCurrentProcessId()) +
+                              L"-" + std::to_wstring(GetTickCount64()));
+    if (!std::filesystem::create_directory(root, ec)) return 2;
+    struct Fixture {
+        std::filesystem::path root;
+        ~Fixture() { std::error_code ec; std::filesystem::remove_all(root, ec); }
+    } fixture{root};
+    g_dataRoot = root / L"Data";
+    const auto missing = xmjd::win::narrow((root / L"已移走的顶功608").wstring());
+    const auto original = "schema=xmjd6\nscheme_source=" + missing + "\nother_setting=preserve\n";
+    if (!writeFile(settingsPath(), original)) return 2;
+    if (runCheck() != 0 || !g_externalSourceUnavailable || g_schemas.front().id != "xmjd6" ||
+        readFile(settingsPath(), 64 * 1024).value_or("") != original) return 3;
+    std::wstring error;
+    if (!writeConfiguration("xmjd6", error) || !settingsValue("scheme_source").empty() ||
+        settingsValue("other_setting") != "preserve") return 4;
     return 0;
 }
 
@@ -1983,12 +2539,31 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         } else result = runVoiceDialog(instance, true);
     } else if (argc >= 2 && _wcsicmp(argv[1], L"--check") == 0) {
         result = runCheck();
+    } else if (argc == 2 && _wcsicmp(argv[1], L"--self-test-source-recovery") == 0) {
+        result = runSourceRecoveryCheck();
     } else if (argc >= 3 && _wcsicmp(argv[1], L"--select") == 0) {
         result = runSelect(xmjd::win::narrow(argv[2]));
     } else if (argc >= 3 && _wcsicmp(argv[1], L"--select-style") == 0) {
         result = runSelectStyle(xmjd::win::narrow(argv[2]));
     } else if (argc >= 3 && _wcsicmp(argv[1], L"--import-scheme") == 0) {
         result = runImportScheme(std::filesystem::path(argv[2]));
+    } else if (argc == 2 && _wcsicmp(argv[1], L"--self-test-cnb-packages") == 0) {
+        CnbPackagePicker picker;
+        picker.selfTest = true;
+        std::string catalog;
+        for (const auto* name : {"xmjd6.zip", "feiding-xmjd6.zip", "yong-xmjd6.zip"}) {
+            catalog += std::string(name) + "\t" + std::string(kCnbPackagePrefix) + name + "\n";
+        }
+        picker.packages = parseCnbPackages(catalog);
+        result = picker.packages.size() == 3 && cnbSourceKey(picker.packages.front()) == kDefaultSchemeUrl &&
+            DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_CNB_PACKAGES), nullptr, cnbPackageProc,
+                            reinterpret_cast<LPARAM>(&picker)) == IDOK ? 0 : 1;
+    } else if (argc >= 2 && _wcsicmp(argv[1], L"--self-test-scheme-sources") == 0) {
+        SourceListDialog data;
+        data.selfTest = true;
+        if (argc >= 3) data.screenshot = argv[2];
+        result = DialogBoxParamW(instance, MAKEINTRESOURCEW(IDD_SCHEME_SOURCES), nullptr, sourceListProc,
+                                 reinterpret_cast<LPARAM>(&data)) == IDOK ? 0 : 1;
     } else if (argc >= 2 && _wcsicmp(argv[1], L"--self-test-ui") == 0) {
         g_selfTest = true;
     } else if (argc >= 3 && _wcsicmp(argv[1], L"--render-styles") == 0) {

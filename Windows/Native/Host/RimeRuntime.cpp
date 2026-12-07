@@ -1,4 +1,5 @@
 #include "RimeRuntime.h"
+#include "../Common/SchemeSource.h"
 #include "../Common/CorrectionPreferences.h"
 #include "../Common/Pipe.h"
 #include "Version.h"
@@ -214,22 +215,18 @@ bool validateResourceTree(const std::filesystem::path& directory) {
     for (const auto* relative : {
              L"xmjd6.schema.yaml", L"default.yaml", L"default.custom.yaml", L"essay.txt",
              L"xmjd6.extended.dict.yaml", L"pinyin_simp.dict.yaml", L"liangfen.dict.yaml",
-             L"lua/xmjd6_processor.lua", L"lua/xmjd6_opencc_filter.lua",
-             L"lua/zzc/xmjd6_zzc_processor.lua", L"zzc_state/char_parts.tsv",
+             L"symbols.yaml", L"lua/xmjd6/xmjd6_topup_processor.lua", L"lua/xmjd6/lazy_simplifier.lua",
+             L"lua/xmjd6/dynamic_phrase.lua", L"lua/xmjd6/eng_quick.lua",
              L"opencc/s2t.json", L"opencc/t2s.json",
              L"opencc/STCharacters.ocd2", L"opencc/STPhrases.ocd2",
              L"opencc/TSCharacters.ocd2", L"opencc/TSPhrases.ocd2",
-             L"opencc/Data/xmjd6_s2g_chars.lua", L"opencc/Data/xmjd6_s2g_phrases_index.lua",
-             L"opencc/Data/xmjd6_s2tw_chars.lua", L"opencc/Data/xmjd6_s2tw_phrases_index.lua",
              L"opencc/Data/xmjd6_emoji_chars.lua", L"opencc/Data/xmjd6_emoji_phrases_index.lua",
-             L"opencc/Data/xmjd6_martian_chars.lua", L"opencc/Data/xmjd6_martian_phrases_index.lua"}) {
+             L"opencc/Data/xmjd6_mars_chars.lua", L"opencc/Data/xmjd6_tofu_chars.lua"}) {
         if (!hasFile(directory / relative)) return false;
     }
-    for (const auto* dataset : {L"xmjd6_s2g", L"xmjd6_s2tw", L"xmjd6_emoji", L"xmjd6_martian"}) {
-        for (const wchar_t shard : std::wstring_view(L"0123456789abcdef")) {
-            const auto filename = std::wstring(dataset) + L"_phrases_" + shard + L".lua";
-            if (!hasFile(directory / L"opencc" / L"Data" / filename)) return false;
-        }
+    for (const wchar_t shard : std::wstring_view(L"0123456789abcdef")) {
+        const auto filename = std::wstring(L"xmjd6_emoji_phrases_") + shard + L".lua";
+        if (!hasFile(directory / L"opencc" / L"Data" / filename)) return false;
     }
     return true;
 }
@@ -373,11 +370,15 @@ bool RimeRuntime::initializeImpl(bool explicitDeploy, bool preparedExternal, int
         std::filesystem::path externalReadyMarker;
         bool reuseExternalBuild = false;
         usingExternalSource_ = !configuredSource.empty();
+        const bool unavailableSource = usingExternalSource_ && !resolveSchemeSource(configuredSource, externalSource);
+        if (unavailableSource) {
+            // Startup must stay usable even when the previously selected directory
+            // was moved or disconnected. Explicit deployments must still fail
+            // rather than claim that an unusable external scheme was applied.
+            if (explicitDeploy || preparedExternal) { errorCode = kRuntimeErrorResources; return false; }
+            usingExternalSource_ = false;
+        }
         if (usingExternalSource_) {
-            if (!resolveSchemeSource(configuredSource, externalSource)) {
-                errorCode = kRuntimeErrorResources;
-                return false;
-            }
             // Both Rime's custom patch resolver and scheme Lua that calls
             // get_user_data_dir() must see the selected source, not the built-in profile.
             userDirectory_ = externalProfile(rootDirectory_, externalSource) / L"Rime";
@@ -548,6 +549,10 @@ bool RimeRuntime::recoverResourceJournal(bool& pendingInitialDeploy, int& errorC
             errorCode = kRuntimeErrorJournal;
             return false;
         }
+        // The published tree may have replaced an older built-in bundle.
+        std::filesystem::remove_all(compiledDirectory_, ec);
+        if (!ec) std::filesystem::create_directories(compiledDirectory_, ec);
+        if (ec) { errorCode = kRuntimeErrorJournal; return false; }
         std::filesystem::remove(journal, ec);
         if (ec) { errorCode = kRuntimeErrorJournal; return false; }
         std::filesystem::remove_all(transaction, ec);
@@ -581,13 +586,18 @@ bool RimeRuntime::recoverResourceJournal(bool& pendingInitialDeploy, int& errorC
 
 bool RimeRuntime::publishResources(bool explicitDeploy, bool& pendingInitialDeploy, int& errorCode) {
     const auto source = executableDirectory_ / L"Resources" / L"Rime";
-    if (hasDirectory(sharedDirectory_)) {
-        if ((!hasPublishedMarker(sharedDirectory_) && !pendingInitialDeploy) || !validateResourceTree(sharedDirectory_)) {
+    const auto bundleId = readSmallFile(source / L".xmjd-bundle-sha256", 64);
+    if (!bundleId || bundleId->size() != 64) { errorCode = kRuntimeErrorResources; return false; }
+    const bool replacing = hasDirectory(sharedDirectory_);
+    if (replacing) {
+        if (!hasPublishedMarker(sharedDirectory_) && !pendingInitialDeploy) {
             errorCode = kRuntimeErrorResources;
             return false;
         }
-        if (explicitDeploy) pendingInitialDeploy = true;
-        return true;
+        if (readSmallFile(sharedDirectory_ / L".xmjd-bundle-sha256", 64) == bundleId && validateResourceTree(sharedDirectory_)) {
+            if (explicitDeploy) pendingInitialDeploy = true;
+            return true;
+        }
     }
     if (!hasDirectory(source)) { errorCode = kRuntimeErrorResources; return false; }
     pendingInitialDeploy = true;
@@ -610,7 +620,7 @@ bool RimeRuntime::publishResources(bool explicitDeploy, bool& pendingInitialDepl
         return false;
     }
 
-    const std::string backupName = "-";
+    const std::string backupName = replacing ? "ResourceRollback-" + utf8(uniqueSuffix()) : "-";
     const auto journal = stagingDirectory_ / L"resource-deploy.journal";
     if (!writeJournal(journal, "prepared", backupName)) {
         errorCode = kRuntimeErrorJournal;
@@ -624,6 +634,11 @@ bool RimeRuntime::publishResources(bool explicitDeploy, bool& pendingInitialDepl
     std::filesystem::rename(incoming, sharedDirectory_, ec);
     if (ec) { errorCode = kRuntimeErrorResources; return false; }
     if (!writeJournal(journal, "new-moved", backupName)) { errorCode = kRuntimeErrorJournal; return false; }
+    if (replacing) {
+        std::filesystem::remove_all(compiledDirectory_, ec);
+        if (!ec) std::filesystem::create_directories(compiledDirectory_, ec);
+        if (ec) { errorCode = kRuntimeErrorResources; return false; }
+    }
     pendingInitialDeploy = true;
     std::filesystem::remove_all(transaction, ec);
     if (ec) { errorCode = kRuntimeErrorResources; return false; }
@@ -741,31 +756,9 @@ std::string RimeRuntime::readSettingsValue(std::string_view key) const {
 }
 
 bool RimeRuntime::resolveSchemeSource(std::string_view configured, std::filesystem::path& resolved) const {
-    std::error_code ec;
-    const auto configuredPath = std::filesystem::path(widen(configured));
-    if (!configuredPath.is_absolute()) return false;
-    const auto candidate = std::filesystem::canonical(configuredPath, ec);
-    if (ec) return false;
-    const auto owned = std::filesystem::weakly_canonical(rootDirectory_, ec);
-    if (ec) return false;
-    const auto overlaps = std::mismatch(candidate.begin(), candidate.end(), owned.begin(), owned.end(),
-        [](const auto& lhs, const auto& rhs) {
-            return CompareStringOrdinal(lhs.c_str(), -1, rhs.c_str(), -1, TRUE) == CSTR_EQUAL;
-        });
-    if (overlaps.first == candidate.end() || overlaps.second == owned.end()) return false;
-    if (!std::filesystem::is_directory(candidate, ec)) return false;
-    if (!std::filesystem::is_regular_file(candidate / L"default.yaml", ec)) return false;
-    bool hasSchema = false;
-    for (std::filesystem::directory_iterator it(candidate, ec), end; it != end && !ec; it.increment(ec)) {
-        const auto name = it->path().filename().wstring();
-        if (it->is_regular_file(ec) && name.size() > 12 &&
-            name.compare(name.size() - 12, 12, L".schema.yaml") == 0) {
-            hasSchema = true;
-            break;
-        }
-    }
-    if (!hasSchema) return false;
-    resolved = candidate;
+    const auto source = resolveExternalSchemeSource(widen(configured), rootDirectory_);
+    if (!source) return false;
+    resolved = source->path;
     return true;
 }
 

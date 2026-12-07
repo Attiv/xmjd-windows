@@ -450,6 +450,20 @@ void testExternalSource(const std::filesystem::path& hostDirectory) {
 
 void testRuntime(const std::filesystem::path& hostDirectory, const std::filesystem::path& root,
                  std::string& stage) {
+    // Simulate a pre-versioned local bundle without touching the user's real profile.
+    const auto legacy = root / L"SharedData/Rime";
+    const auto compiled = root / L"Staging/Rime";
+    const auto user = root / L"UserData/Rime";
+    std::filesystem::create_directories(legacy);
+    std::filesystem::create_directories(compiled);
+    std::filesystem::create_directories(user);
+    std::ofstream(legacy / L".xmjd-resource-ready") << "xmjd6\n";
+    std::ofstream(legacy / L"old-resource.txt") << "old bundle\n";
+    std::ofstream(compiled / L"old-cache.bin") << "old build\n";
+    std::ofstream(user / L"private-words.txt") << "keep user data\n";
+    const auto missingSource = root.parent_path() / (root.filename().wstring() + L"-已移走的顶功608");
+    const auto missing = "schema=xmjd6\nscheme_source=" + missingSource.u8string() + "\n";
+    std::ofstream(root / L"settings.ini", std::ios::binary) << missing;
     const DataLock lock(root);
     RimeRuntime runtime(hostDirectory, root);
     require(!runtime.ready(), "初始化前不应 ready");
@@ -464,7 +478,17 @@ void testRuntime(const std::filesystem::path& hostDirectory, const std::filesyst
             "未加载 Host 输出目录中的真实 rime.dll");
     require(std::filesystem::is_regular_file(root / L"SharedData/Rime/.xmjd-resource-ready"),
             "首次部署未发布资源就绪标记");
-    for (const auto* name : {L"pinyin_simp", L"liangfen", L"xmjd6.gbk"}) {
+    require(std::filesystem::is_regular_file(legacy / L".xmjd-bundle-sha256") &&
+            !std::filesystem::exists(legacy / L"old-resource.txt") && !std::filesystem::exists(compiled / L"old-cache.bin") &&
+            std::filesystem::is_regular_file(user / L"private-words.txt"), "未把旧版内置缓存迁移到新方案或丢失用户数据");
+    {
+        std::ifstream config(root / L"settings.ini", std::ios::binary);
+        const std::string contents{std::istreambuf_iterator<char>(config), std::istreambuf_iterator<char>()};
+        require(contents == missing, "启动回退不应改写外部来源设置");
+    }
+    // The remaining tests model applying a new built-in selection explicitly.
+    std::ofstream(root / L"settings.ini", std::ios::binary | std::ios::trunc) << "schema=xmjd6\n";
+    for (const auto* name : {L"pinyin_simp", L"liangfen", L"xmjd6.o"}) {
         require(std::filesystem::is_regular_file(root / L"Staging/Rime" /
                     (std::wstring(name) + L".table.bin")),
                 "反查依赖词典未编译，检查 default.yaml 预设和 schema 依赖");
@@ -477,7 +501,7 @@ void testRuntime(const std::filesystem::path& hostDirectory, const std::filesyst
     require(!initial.asciiMode, "全新用户会话未默认使用中文模式");
     requireEmpty(initial);
 
-    // 测试码来自锁定 zip 的 xmjd6.danzi/core 字典；F7 来自方案 key_binder。
+    // 测试码来自锁定 ZIP；简繁用顶功608 自己的 $ 键绑定。
     auto compose = [&](char key, const std::string& expectedFirst) {
         require(runtime.processKey(session, static_cast<unsigned char>(key), 0),
                 std::string("processKey 未处理测试码 ") + key);
@@ -536,15 +560,16 @@ void testRuntime(const std::filesystem::path& hostDirectory, const std::filesyst
     requireEmpty(runtime.snapshot(session));
     requireEmpty(runtime.snapshot(session));
 
-    stage = "F7 触发打包 Lua/OpenCC 数据的 个→個 转换";
+    stage = "顶功608 的 $ 触发 Lua/OpenCC 简繁转换";
     compose('g', "个");
-    runtime.cancel(session);
-    require(runtime.processKey(session, 0xffc4, 0), "F7 简繁切换未被处理");
-    requireEmpty(runtime.snapshot(session));
-    compose('g', "個");
+    require(runtime.processKey(session, '$', 0), "$ 简繁切换未被处理");
+    const auto traditional = runtime.snapshot(session);
+    require(!traditional.candidates.empty() && traditional.candidates.front().text == "個", "简繁未生效；" + describe(traditional));
     require(runtime.selectCandidate(session, 0), "繁体候选 selectCandidate(0) 失败");
     consumeOnce("個");
-    require(runtime.processKey(session, 0xffc4, 0), "F7 切回简体未被处理");
+    compose('g', "個");
+    require(runtime.processKey(session, '$', 0), "$ 切回简体未被处理");
+    runtime.cancel(session);
     compose('g', "个");
     runtime.cancel(session);
     requireEmpty(runtime.snapshot(session));
@@ -579,6 +604,21 @@ void testRuntime(const std::filesystem::path& hostDirectory, const std::filesyst
     require(!runtime.selectCandidate(session, 0), "已销毁会话仍可选择候选");
     requireEmpty(runtime.snapshot(session));
     require(deliveredCommits == 4 && deliveredText == "你不n個", "上屏次数或汇总文本异常");
+
+    stage = "内置顶功608：ka 加空格提交可以";
+    const auto topup = runtime.createSession();
+    require(topup && runtime.processKey(topup, 'k', 0) && runtime.processKey(topup, 'a', 0) &&
+            runtime.processKey(topup, ' ', 0) && runtime.snapshot(topup).commitText == "可以", "内置顶功608不能上屏");
+    runtime.destroySession(topup);
+
+    stage = "顶功608 Lua：数字后的英文点与普通中文句号";
+    const auto punctuation = runtime.createSession();
+    require(punctuation && runtime.processKey(punctuation, '1', 0) &&
+            runtime.snapshot(punctuation).commitText == "1" && runtime.processKey(punctuation, '.', 0) &&
+            runtime.snapshot(punctuation).commitText == ".", "Lua 未保留数字后的半角点");
+    require(runtime.processKey(punctuation, '.', 0) && runtime.snapshot(punctuation).commitText == "。",
+            "普通英文点未保持中文句号");
+    runtime.destroySession(punctuation);
 
     stage = "使用 Mac 原模型修正邻键误按和多按一个键";
     // The bundled dictionary has 岱山 at dhef; the Mac demo uses a newer dictionary.

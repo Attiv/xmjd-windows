@@ -24,6 +24,14 @@ $deployOut = Join-Path (Split-Path -Parent $ResultPath) 'host-deploy.out'
 $deployProcess = Start-Process -FilePath $HostPath -ArgumentList '--deploy' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $deployOut -RedirectStandardError ($deployOut + '.err')
 $deploy = (Get-Content -LiteralPath $deployOut -Raw -ErrorAction SilentlyContinue)
 if ($deployProcess.ExitCode -ne 0 -or $deploy -notmatch 'deploy-ok') { throw "Host deployment failed: $deploy" }
+$profile = Join-Path ([Environment]::GetFolderPath([Environment+SpecialFolder]::LocalApplicationData)) 'XMJD'
+$settingsPath = Join-Path $profile 'settings.ini'
+$removedSource = Join-Path $env:USERPROFILE ('missing-XMJD-source-' + [guid]::NewGuid().ToString('N'))
+$storedSettings = "schema=xmjd6`nscheme_source=$removedSource`n"
+[IO.File]::WriteAllText($settingsPath, $storedSettings, [Text.UTF8Encoding]::new($false))
+$settingsExe = Join-Path (Split-Path -Parent $HostPath) 'XMJDSettings.exe'
+$settingsCheck = Start-Process -FilePath $settingsExe -ArgumentList '--check' -Wait -PassThru -WindowStyle Hidden
+if ($settingsCheck.ExitCode -ne 0) { throw "Installed Settings rejected the missing-source fallback: $($settingsCheck.ExitCode)" }
 $hostProcess = Start-Process -FilePath $HostPath -PassThru -WindowStyle Hidden
 try {
     # Initialization has already completed. Waiting on the process with a bounded
@@ -33,7 +41,8 @@ try {
     $healthProcess = Start-Process -FilePath $HostPath -ArgumentList '--health' -Wait -PassThru -NoNewWindow -RedirectStandardOutput $healthOut -RedirectStandardError ($healthOut + '.err')
     $health = (Get-Content -LiteralPath $healthOut -Raw -ErrorAction SilentlyContinue)
     if ($healthProcess.ExitCode -ne 0 -or $health.Trim() -ne 'ok') { throw "Host health failed: $health" }
-    [IO.File]::WriteAllText($ResultPath, "PASS: ordinary non-admin interactive user; real deployment; Host startup; authenticated pipe health.`r`n")
+    if ([IO.File]::ReadAllText($settingsPath) -cne $storedSettings) { throw 'Automatic fallback unexpectedly changed saved settings.' }
+    [IO.File]::WriteAllText($ResultPath, "PASS: ordinary non-admin interactive user; real deployment; missing-source recovery in Settings and Host; authenticated pipe health.`r`n")
 } finally {
     # This is the test's own disposable Host, never an editor or unrelated app.
     if (-not $hostProcess.HasExited) { Stop-Process -Id $hostProcess.Id -Force }

@@ -32,7 +32,7 @@
   },
   "scheme": {
     "path": "../xmjd/xmjd.zip",
-    "sha256": "bd7ba2a9763367a29f42e9a88bd330d5e6b99e6340e27b2919ead1f6885d546f"
+    "sha256": "aec79970244ae388823f822247074cae132243c4839087c47ed61f43ef58d7ea"
   },
   "dataAssets": [
     { "name": "essay.txt", "url": "https://raw.githubusercontent.com/rime/rime-essay/d95eeae056df429ecf993038c325a216f0b28c5b/essay.txt", "sha256": "e7068093fad10a6d86b3a68f1067df474a01383b212bfa9836c6b99adac26ecb" }
