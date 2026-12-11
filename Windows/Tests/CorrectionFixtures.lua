@@ -30,6 +30,7 @@ local function fixture(code)
         input = code, composition = { back = function() return segment end },
         property_update_notifier = notifier(), select_notifier = notifier(), commit_notifier = notifier(),
         get_property = function(_, name) return properties[name] or "" end,
+        get_option = function() return false end,
         set_property = function(_, name, value) properties[name] = value end,
         get_selected_candidate = function(self) return self.selected end,
     }
@@ -106,5 +107,44 @@ do
     assert(filter(env, rows) == "红", "learning must not relax the Windows two-key hard confidence floor")
     score(properties, "gh", "L\t红\tgh\t-10\t0\nC\t月\tgv\t-4.5\t3\nC\t光\tgm\t-5.3\t3")
     assert(filter(env, rows) == "红|月", "two-key mode must still show at most one correction")
+    ranker.fini(env)
+end
+
+do
+    local env, context, segment, properties = fixture("xbk")
+    local queried = {}
+    Component = { TableTranslator = function()
+        return { query = function(self, code)
+            queried[#queried + 1] = code
+            assert(not self.enable_completion, "three keys must use exact dictionary lookup")
+            if code == "xbk" then return candidates({ Candidate("table", 0, 3, "想不开") }) end
+            if code == "xbko" then return candidates({ Candidate("table", 0, 4, "星巴克") }) end
+            if code == "xabk" then error("three keys must not insert an interior letter") end
+        end }
+    end }
+    translator.init(env)
+    translator.func(context.input, segment, env)
+    assert(#queried == 0, "typing the third key must not do hidden lookups")
+    properties.xmjd6_msime_enhanced = "1"
+    properties.xmjd6_msime_request_missing = "msime2\t19\txbk"
+    context.property_update_notifier.callback(context, "xmjd6_msime_request_missing")
+    assert(properties.xmjd6_msime_pool:find("\nM\t星巴克\txbko", 1, true), "real one-key suffix not queried")
+    for _, code in ipairs(queried) do
+        assert(code == "xbk" or code:match("^xbk[a-z]$"), "nonterminal lookup on short code")
+    end
+    assert(#queried == 27, "one lookup for baseline and 26 bounded suffixes")
+    translator.fini(env)
+    ranker.init(env)
+    local ordinary = { Candidate("table", 0, 3, "想不开"), Candidate("table", 0, 3, "其它词"),
+        Candidate("completion", 0, 3, "星巴克"), Candidate("candidate_order", 0, 3, "星巴克") }
+    score(properties, "xbk", "L\t想不开\txbk\t-5.54\t-1.4\nM\t星巴克\txbko\t-3.28\t1.14"
+        .. "\nM\t无效漏键\txabk\t0\t9\nC\t无效邻键\txhk\t0\t9")
+    local out = {}
+    yield = function(candidate) out[#out + 1] = candidate end
+    ranker.func(candidates(ordinary), env)
+    assert(#out == 3 and out[1] == ordinary[1] and out[2].text == "星巴克" and out[2].comment == "〔推荐〕"
+        and out[3] == ordinary[2], "real suffix must be the only promoted candidate and retain ordinary order")
+    properties.xmjd6_msime_request_missing = ""
+    assert(filter(env, ordinary) == "想不开|其它词|星巴克|星巴克", "an expired request must not alter candidates")
     ranker.fini(env)
 end

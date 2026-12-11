@@ -2094,11 +2094,13 @@ INT_PTR CALLBACK correctionProc(HWND dialog, UINT message, WPARAM wParam, LPARAM
         EnableWindow(GetDlgItem(dialog, IDC_CORRECTION_STRENGTH), on);
         EnableWindow(GetDlgItem(dialog, IDC_CORRECTION_LEAD), on);
         EnableWindow(GetDlgItem(dialog, IDC_CORRECTION_SINGLE_CHARACTER), on);
+        EnableWindow(GetDlgItem(dialog, IDC_CORRECTION_ENHANCED), on);
     };
     if (message == WM_INITDIALOG) {
         const auto prefs = xmjd::loadCorrectionPreferences(g_dataRoot);
         CheckDlgButton(dialog, IDC_CORRECTION_ENABLED, prefs.enabled ? BST_CHECKED : BST_UNCHECKED);
         CheckDlgButton(dialog, IDC_CORRECTION_SINGLE_CHARACTER, prefs.singleCharacter ? BST_CHECKED : BST_UNCHECKED);
+        CheckDlgButton(dialog, IDC_CORRECTION_ENHANCED, prefs.enhanced ? BST_CHECKED : BST_UNCHECKED);
         SetDlgItemInt(dialog, IDC_CORRECTION_STRENGTH, prefs.strength, FALSE);
         SendDlgItemMessageW(dialog, IDC_CORRECTION_STRENGTH, EM_SETLIMITTEXT, 3, 0);
         for (int v = 10; v <= 30; ++v) {
@@ -2137,6 +2139,7 @@ INT_PTR CALLBACK correctionProc(HWND dialog, UINT message, WPARAM wParam, LPARAM
         auto prefs = xmjd::loadCorrectionPreferences(g_dataRoot);
         prefs.enabled = IsDlgButtonChecked(dialog, IDC_CORRECTION_ENABLED) == BST_CHECKED;
         prefs.singleCharacter = IsDlgButtonChecked(dialog, IDC_CORRECTION_SINGLE_CHARACTER) == BST_CHECKED;
+        prefs.enhanced = IsDlgButtonChecked(dialog, IDC_CORRECTION_ENHANCED) == BST_CHECKED;
         prefs.strength = static_cast<int>(strength);
         prefs.leadTenths = static_cast<int>(lead) + 10;
         if (!xmjd::saveCorrectionPreferences(g_dataRoot, prefs)) {
@@ -2224,6 +2227,7 @@ INT_PTR CALLBACK settingsProc(HWND dialog, UINT message, WPARAM wParam, LPARAM l
                 GetDlgItem(correctionDialog, IDC_CORRECTION_STRENGTH) &&
                 GetDlgItem(correctionDialog, IDC_CORRECTION_RESET) &&
                 GetDlgItem(correctionDialog, IDC_CORRECTION_SINGLE_CHARACTER) &&
+                GetDlgItem(correctionDialog, IDC_CORRECTION_ENHANCED) &&
                 SendDlgItemMessageW(correctionDialog, IDC_CORRECTION_LEAD, CB_GETCOUNT, 0, 0) == 21;
             if (correctionDialog) DestroyWindow(correctionDialog);
             if (!correctionControls) {

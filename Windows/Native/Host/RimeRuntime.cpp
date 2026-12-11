@@ -960,7 +960,9 @@ bool RimeRuntime::processKey(std::uint64_t session, std::uint32_t key, std::uint
 bool RimeRuntime::selectCandidate(std::uint64_t session, std::uint32_t pageIndex) {
     auto* state = findSession(session);
     if (!ready_ || !state || pageIndex >= kMaxCandidates || !api_->find_session(state->id)) return false;
-    return api_->select_candidate_on_current_page(state->id, pageIndex) != 0;
+    const bool selected = api_->select_candidate_on_current_page(state->id, pageIndex) != 0;
+    if (selected && state->enhanced) cancelShortCorrection(*state);
+    return selected;
 }
 
 void RimeRuntime::finalize(std::uint64_t session, bool convert) {
@@ -973,6 +975,7 @@ void RimeRuntime::finalize(std::uint64_t session, bool convert) {
     }
     if (state->pendingRawCommit.empty()) state->pendingRawCommit = raw;
     api_->clear_composition(state->id);
+    if (state->enhanced) cancelShortCorrection(*state);
 }
 
 void RimeRuntime::cancel(std::uint64_t session) {
@@ -980,6 +983,7 @@ void RimeRuntime::cancel(std::uint64_t session) {
     if (!ready_ || !state || !api_->find_session(state->id)) return;
     state->pendingRawCommit.clear();
     api_->clear_composition(state->id);
+    if (state->enhanced) cancelShortCorrection(*state);
     (void)takeCommit(api_, state->id);
 }
 
@@ -1074,6 +1078,9 @@ void RimeRuntime::setCorrectionContext(std::uint64_t session, std::string_view t
         state->pendingPool.clear();
         state->correction = {};
         state->singleCharacter = p.enabled && p.singleCharacter;
+        state->enhanced = p.enabled && p.enhanced;
+        state->hasChineseContext = state->enhanced && correction::hasChineseContext(state->precedingText);
+        api_->set_property(state->id, "xmjd6_msime_enhanced", state->enhanced ? "1" : "0");
         api_->set_property(state->id, "xmjd6_msime_epoch", std::to_string(++state->correctionEpoch).c_str());
         api_->set_property(state->id, "xmjd6_msime_scores", "");
         api_->set_property(state->id, "xmjd6_msime_strength", std::to_string(p.strength).c_str());
@@ -1094,13 +1101,17 @@ void RimeRuntime::setCorrectionContext(std::uint64_t session, std::string_view t
 
 namespace {
 constexpr ULONGLONG kShortCorrectionPauseMs = 250;
+constexpr ULONGLONG kEnhancedThreeCodePauseMs = 150;
+constexpr ULONGLONG kEnhancedLongCodePauseMs = 35;
 }
 
 bool RimeRuntime::correctionEligible(const Session& state, const Snapshot& snapshot) const noexcept {
     return correctionWorker_ && snapshot.correctionAvailable && !state.precedingText.empty() && !snapshot.asciiMode &&
            snapshot.page == 0 && snapshot.highlightedIndex == 0 &&
            correction::validCode(snapshot.rawInput) && !snapshot.candidates.empty() &&
-           (snapshot.rawInput.size() != 2 || state.singleCharacter);
+           (snapshot.rawInput.size() != 2 || state.singleCharacter) &&
+           (snapshot.rawInput.size() != 3 || (state.enhanced && state.hasChineseContext &&
+               correction::enhancedCode(snapshot.rawInput)));
 }
 
 void RimeRuntime::cancelShortCorrection(Session& state) noexcept {
@@ -1110,6 +1121,7 @@ void RimeRuntime::cancelShortCorrection(Session& state) noexcept {
     state.pendingPool.clear();
     state.correction = {};
     api_->set_property(state.id, "xmjd6_msime_short_request", "");
+    api_->set_property(state.id, "xmjd6_msime_request_missing", "");
 }
 
 bool RimeRuntime::submitCorrectionPool(Session& state, std::string_view rawInput) {
@@ -1133,16 +1145,20 @@ void RimeRuntime::queueCorrection(Session& state, Snapshot& snapshot) noexcept {
             state.pendingPool.clear();
             return;
         }
-        if (snapshot.rawInput.size() == 2) {
+        const auto length = snapshot.rawInput.size();
+        const bool enhanced = state.enhanced && state.hasChineseContext && correction::enhancedCode(snapshot.rawInput);
+        if (length == 2 || enhanced) {
             if (state.shortCode != snapshot.rawInput) {
                 cancelShortCorrection(state);
                 state.pendingPool.clear();
                 state.correction = {};
                 state.shortCode = snapshot.rawInput;
-                state.shortReadyAt = GetTickCount64() + kShortCorrectionPauseMs;
+                const auto delay = length == 2 ? kShortCorrectionPauseMs :
+                    length == 3 ? kEnhancedThreeCodePauseMs : kEnhancedLongCodePauseMs;
+                state.shortReadyAt = GetTickCount64() + delay;
             }
             if (state.shortReadyAt) {
-                // Don't run neighbour queries on the second letter's key path.
+                // Hidden expansion belongs to the timer; ordinary key processing stays responsive.
                 snapshot.correctionPending = true;
                 return;
             }
@@ -1175,7 +1191,15 @@ std::optional<Snapshot> RimeRuntime::refreshCandidates(std::uint64_t session) {
             state->shortReadyAt = 0;
             api_->set_property(state->id, "xmjd6_msime_pool", "");
             const auto gate = std::to_string(state->correctionEpoch) + "\t" + state->shortCode;
-            api_->set_property(state->id, "xmjd6_msime_short_request", gate.c_str());
+            if (state->shortCode.size() == 2) {
+                api_->set_property(state->id, "xmjd6_msime_short_request", gate.c_str());
+            } else {
+                // A retyped short spelling can share the same context epoch. Drop
+                // the old response before granting permission to build its new pool.
+                api_->set_property(state->id, "xmjd6_msime_scores", "");
+                const auto request = "msime2\t" + gate;
+                api_->set_property(state->id, "xmjd6_msime_request_missing", request.c_str());
+            }
             if (!submitCorrectionPool(*state, state->shortCode)) return std::nullopt;
         }
         if (!state->correction.valid()) return std::nullopt;
@@ -1214,6 +1238,7 @@ Snapshot RimeRuntime::snapshot(std::uint64_t session, bool drainCommit) {
         state->correctionEpoch && !state->precedingText.empty()) {
         try {
             state->precedingText = correction::trailingContext(state->precedingText + result.commitText);
+            state->hasChineseContext = state->enhanced && correction::hasChineseContext(state->precedingText);
             cancelShortCorrection(*state);
             state->pendingPool.clear();
             state->correction = {};

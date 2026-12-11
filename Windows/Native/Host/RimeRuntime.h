@@ -64,6 +64,8 @@ private:
         std::string pendingPool;
         std::future<std::string> correction;
         bool singleCharacter = false;
+        bool enhanced = false;
+        bool hasChineseContext = false;
         std::string shortCode;
         ULONGLONG shortReadyAt = 0;
     };

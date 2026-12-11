@@ -131,8 +131,17 @@ std::string format(float v) {
     return out.ec == std::errc{} ? std::string(buf, out.ptr) : std::string{};
 }
 
-bool validVariant(std::string_view typed, std::string_view variant, bool legal) {
-    if (legal) return variant == typed;
+bool validVariant(std::string_view typed, std::string_view variant, std::string_view kind) {
+    if (kind == "L") return variant == typed;
+    if (kind == "M") {
+        if (!enhancedCode(typed) || typed.size() > 5 || !validCode(variant) ||
+            variant.size() != typed.size() + 1) return false;
+        if (typed.size() == 3) return variant.substr(0, typed.size()) == typed;
+        const auto [variantMismatch, typedMismatch] = std::mismatch(
+            variant.begin(), variant.end(), typed.begin(), typed.end());
+        return std::equal(variantMismatch + 1, variant.end(), typedMismatch, typed.end());
+    }
+    if (kind != "C" || typed.size() == 3) return false;
     if (variant.size() == typed.size()) return validCode(variant);
     if (typed.size() < 4 || variant.size() + 1 != typed.size()) return false;
     // The shorter code must be obtainable by dropping exactly one typed key.
@@ -145,8 +154,25 @@ bool validVariant(std::string_view typed, std::string_view variant, bool legal) 
 } // namespace
 
 bool validCode(std::string_view code) noexcept {
-    return (code.size() == 2 || (code.size() >= 4 && code.size() <= 6)) &&
+    return code.size() >= 2 && code.size() <= 6 &&
            code.find_first_not_of("abcdefghijklmnopqrstuvwxyz") == code.npos;
+}
+
+bool enhancedCode(std::string_view code) noexcept {
+    return code.size() >= 3 && validCode(code) &&
+           (code.size() > 3 || std::string_view("avuio").find(code.front()) == code.npos);
+}
+
+bool hasChineseContext(std::string_view text) {
+    if (!validUtf8(text)) return false;
+    unsigned count = 0;
+    for (const auto c : scalars(text)) {
+        if ((c >= 0x3400 && c <= 0x9fff) || (c >= 0xf900 && c <= 0xfaff) ||
+            (c >= 0x20000 && c <= 0x323af)) {
+            if (++count == 2) return true;
+        }
+    }
+    return false;
 }
 
 std::string trailingContext(std::string_view text) {
@@ -233,6 +259,7 @@ struct Worker::Impl {
         if (lines.size() < 2 || lines.size() > 97) return {};
         const auto head = split(lines.front(), '\t');
         if (head.size() != 3 || head[0] != "msime2" || !validCode(head[2])) return {};
+        if (head[2].size() == 3 && (!enhancedCode(head[2]) || !hasChineseContext(context))) return {};
         if (!scorer) {
             std::ifstream file(resources / "vocab.tsv", std::ios::binary);
             unsigned cp = 0, idx = 0;
@@ -265,9 +292,8 @@ struct Worker::Impl {
         };
         for (std::size_t i = 1; i < lines.size(); ++i) {
             const auto fields = split(lines[i], '\t');
-            if (fields.size() != 3 || (fields[0] != "L" && fields[0] != "C") ||
-                (i == 1 && fields[0] != "L") ||
-                !validVariant(head[2], fields[2], fields[0] == "L")) return {};
+            if (fields.size() != 3 || (i == 1 && fields[0] != "L") ||
+                !validVariant(head[2], fields[2], fields[0])) return {};
             auto codes = scalars(fields[1]);
             if (head[2].size() == 2 && codes.size() != 1) return {};
             std::vector<int32_t> body;

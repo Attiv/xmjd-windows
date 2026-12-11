@@ -14,6 +14,33 @@ local NEIGHBORS = {
 local MAX_POOL = 96
 local MAX_LEGAL = 5
 local MAX_INSPECTED = 12
+local MAX_ENHANCED_LEGAL = 12
+local SHORT_MISSING_SLOTS = 24
+local LETTERS = "abcdefghijklmnopqrstuvwxyz"
+local MISSING_SLOTS = 40
+local MISSING_SECONDS = 0.004
+local MISSING_MAX_TABLES = 4
+local MISSING_MAX_SOURCES = 64
+local MISSING_MAX_INSPECTED = 6
+
+local function is_han_codepoint(code)
+    return (code >= 0x3400 and code <= 0x9fff)
+        or (code >= 0xf900 and code <= 0xfaff)
+        or (code >= 0x20000 and code <= 0x3134f)
+end
+
+local function has_two_han_context(context)
+    local ok, supplied = pcall(function() return context:get_property("xmjd6_before_cursor") end)
+    if not ok or type(supplied) ~= "string" or string.byte(supplied, 1) ~= 1 then return false end
+    local count = 0
+    for _, code in utf8.codes(string.sub(supplied, 2)) do
+        if is_han_codepoint(code) then
+            count = count + 1
+            if count >= 2 then return true end
+        end
+    end
+    return false
+end
 
 local function supported(candidate, short)
     if candidate.type ~= "table" and candidate.type ~= "completion"
@@ -29,10 +56,103 @@ local function supported(candidate, short)
     return length and length > 0 and length <= 16 and not text:find("[%c]")
 end
 
-local function build_pool(input, segment, env, short)
+local function exact_tables(env)
+    if env.exact_tables then return env.exact_tables end
+    -- Reuse the existing primary translator. A second native translator
+    -- attached to a writable dictionary would register duplicate commit hooks.
+    local tables = { env.exact_translator }
+    local function add(namespace)
+        if #tables >= MISSING_MAX_TABLES then return end
+        local ok, translator = pcall(function()
+            local component = Component.TableTranslator(env.engine, namespace, "table_translator")
+            if component then component.enable_completion = false end
+            return component
+        end)
+        if ok and translator then tables[#tables + 1] = translator end
+    end
+    -- Rime flattens every enabled import table into the primary dictionary.
+    local config = env.engine.schema and env.engine.schema.config
+    if config then
+        local ok, size = pcall(function() return config:get_list_size("engine/translators") end)
+        local seen = { translator = true }
+        for i = 0, math.min(ok and size or 0, MISSING_MAX_SOURCES) - 1 do
+            local declaration = config:get_string("engine/translators/@" .. i) or ""
+            local namespace = declaration:match("^table_translator@([%w_.%-]+)$")
+            if namespace and not seen[namespace] then
+                seen[namespace] = true
+                local tag = config:get_string(namespace .. "/tag")
+                -- Never attach a second learner to writable custom databases.
+                -- stabledb is genuinely read-only; explicit learn-off tables
+                -- and the stock read-only custom phrase source are safe to query.
+                local readonly = config:get_string(namespace .. "/db_class") == "stabledb"
+                    or config:get_bool(namespace .. "/enable_user_dict") == false
+                if readonly and (not tag or tag == "" or tag == "abc") then add(namespace) end
+            end
+            if #tables >= MISSING_MAX_TABLES then break end
+        end
+    end
+    env.exact_tables = tables
+    return tables
+end
+
+local function is_han_phrase(text)
+    local count = utf8.len(text)
+    if not count or count < 2 then return false end
+    for _, scalar in utf8.codes(text) do
+        if not is_han_codepoint(scalar) then return false end
+    end
+    return true
+end
+
+local function omissions(input, segment, env, seen_text, terminal_only)
+    local groups, seen_code = {}, {}
+    local tables = exact_tables(env)
+    if #tables == 0 then return groups end
+    local deadline = os.clock() + MISSING_SECONDS
+    local lookups = 0
+    -- Three-code words only try a final key. Longer codes still check the
+    -- final gap first and then all interior gaps while the budget lasts.
+    local last_gap = terminal_only and #input + 1 or 1
+    local lookup_limit = #tables * #LETTERS * (#input + 2 - last_gap)
+    for gap = #input + 1, last_gap, -1 do
+        local prefix, suffix = input:sub(1, gap - 1), input:sub(gap)
+        for letter in LETTERS:gmatch(".") do
+            local code = prefix .. letter .. suffix
+            if not seen_code[code] then
+                seen_code[code] = true
+                local hits, hit_set = {}, {}
+                for _, translator in ipairs(tables) do
+                    if lookups >= lookup_limit or os.clock() >= deadline then
+                        if #hits > 0 then groups[#groups + 1] = { code = code, hits = hits } end
+                        return groups
+                    end
+                    lookups = lookups + 1
+                    local translation = translator:query(code, segment)
+                    if translation then
+                        local examined = 0
+                        for candidate in translation:iter() do
+                            examined = examined + 1
+                            local text = candidate.text
+                            if supported(candidate) and candidate.type ~= "completion" and not seen_text[text]
+                                and not hit_set[text] and is_han_phrase(text) then
+                                hit_set[text] = true
+                                hits[#hits + 1] = text
+                            end
+                            if examined >= MISSING_MAX_INSPECTED then break end
+                        end
+                    end
+                end
+                if #hits > 0 then groups[#groups + 1] = { code = code, hits = hits } end
+            end
+        end
+    end
+    return groups
+end
+
+local function build_pool(input, segment, env, short, enhanced)
     local context = env.engine.context
     -- The host app installs this translator only into 键道6-family schemas; no ID check here.
-    if not input or not segment or (not short and #input < 4) or #input > 6
+    if not input or not segment or (not short and #input < (enhanced and 3 or 4)) or #input > 6
         or not input:match("^[a-z]+$") or not segment:has_tag("abc")
         or segment.start ~= 0 or segment._end ~= #input
         or context:get_property("xmjd6_context_features_enabled") ~= "1" then
@@ -46,10 +166,14 @@ local function build_pool(input, segment, env, short)
         return
     end
     local header = "msime2\t" .. epoch .. "\t" .. input
-    -- Score refreshes re-run translators; the pool depends only on this header.
-    if context:get_property("xmjd6_msime_pool"):sub(1, #header + 1) == header .. "\n" then return end
+    local three_code = #input == 3
+    if enhanced and (context:get_property("xmjd6_msime_enhanced") ~= "1"
+        or context:get_property("xmjd6_msime_request_missing") ~= header
+        or not has_two_han_context(context) or (three_code and input:match("^[avuio]"))) then return end
+    -- A delayed enhanced request can replace the ordinary pool for this code.
+    if not enhanced and context:get_property("xmjd6_msime_pool"):sub(1, #header + 1) == header .. "\n" then return end
     local lines = { header }
-    local translator = short and env.exact_translator or env.translator
+    local translator = (short or three_code) and env.exact_translator or env.translator
     local seen, count = {}, 0
     local function append(kind, text, code)
         if count >= MAX_POOL or seen[text] then return end
@@ -57,19 +181,63 @@ local function build_pool(input, segment, env, short)
         count = count + 1
         lines[#lines + 1] = kind .. "\t" .. text .. "\t" .. code
     end
+    local function add_missing(groups, limit)
+        for depth = 1, MISSING_MAX_INSPECTED * MISSING_MAX_TABLES do
+            local found = false
+            for _, group in ipairs(groups) do
+                local text = group.hits[depth]
+                if text then
+                    found = true
+                    if count < limit then append("M", text, group.code) end
+                end
+            end
+            if not found or count >= limit then break end
+        end
+    end
+    local legal_limit = enhanced and not three_code and MAX_ENHANCED_LEGAL or MAX_LEGAL
+    local completion_baseline
     local existing = translator:query(input, segment)
     if existing then
         local inspected = 0
         for candidate in existing:iter() do
             inspected = inspected + 1
-            if supported(candidate, short) then append("L", candidate.text, input) end
-            if count >= MAX_LEGAL or (short and inspected >= MAX_INSPECTED) then break end
+            if supported(candidate, short) then
+                if enhanced and candidate.type == "completion" then
+                    completion_baseline = completion_baseline or candidate.text
+                else
+                    append("L", candidate.text, input)
+                end
+            end
+            if count >= legal_limit or (short and inspected >= MAX_INSPECTED)
+                or (enhanced and inspected >= MAX_ENHANCED_LEGAL * 2) then break end
         end
+    end
+    if enhanced and count < legal_limit then
+        local tables = exact_tables(env)
+        for index = 2, #tables do
+            local translation = tables[index]:query(input, segment)
+            if translation then
+                local inspected = 0
+                for candidate in translation:iter() do
+                    if supported(candidate, false) and candidate.type ~= "completion" then append("L", candidate.text, input) end
+                    inspected = inspected + 1
+                    if count >= legal_limit or inspected >= MAX_INSPECTED then break end
+                end
+            end
+            if count >= legal_limit then break end
+        end
+        if not three_code and count == 0 and completion_baseline then append("L", completion_baseline, input) end
     end
     -- A hidden pool must never turn a spelling with no normal candidate into an
     -- automatic first choice. At least one legal baseline is required for scoring.
     if count == 0 then
         context:set_property("xmjd6_msime_pool", "")
+        return
+    end
+    local legal_count = count
+    if three_code then
+        add_missing(omissions(input, segment, env, seen, true), math.min(MAX_POOL, legal_count + SHORT_MISSING_SLOTS))
+        context:set_property("xmjd6_msime_pool", count > legal_count and table.concat(lines, "\n") or "")
         return
     end
     local codes, seen_codes = {}, {}
@@ -120,12 +288,28 @@ local function build_pool(input, segment, env, short)
     end
     -- Round-robin prevents one code's many completions from consuming the pool
     -- before the other variants are checked; the model ranks what gets in.
-    for depth = 1, MAX_INSPECTED do
-        for _, variant in ipairs(variants) do
-            local text = variant.hits[depth]
-            if text then append("C", text, variant.code) end
+    local groups = enhanced and #input <= 5 and omissions(input, segment, env, seen, false) or {}
+    local reserved = {}
+    local neighbor_limit = #groups > 0 and math.max(legal_count, MAX_POOL - MISSING_SLOTS) or MAX_POOL
+    for _, group in ipairs(groups) do
+        for _, text in ipairs(group.hits) do reserved[text] = true end
+    end
+    local function add_neighbors()
+        for depth = 1, MAX_INSPECTED do
+            for _, variant in ipairs(variants) do
+                local text = variant.hits[depth]
+                if text and not reserved[text] then
+                    if count >= neighbor_limit then return end
+                    append("C", text, variant.code)
+                end
+            end
         end
-        if count >= MAX_POOL then break end
+    end
+    add_neighbors()
+    add_missing(groups, math.min(MAX_POOL, count + MISSING_SLOTS))
+    if #groups > 0 and count < MAX_POOL then
+        neighbor_limit, reserved = MAX_POOL, {}
+        add_neighbors()
     end
     local pool = table.concat(lines, "\n")
     if context:get_property("xmjd6_msime_pool") ~= pool then
@@ -143,11 +327,17 @@ local function init(env)
     env.exact_translator.enable_completion = false
     local context = env.engine.context
     env.short_request_connection = context.property_update_notifier:connect(function(current, name)
-        if name ~= "xmjd6_msime_short_request" or current:get_property(name) == "" then return end
+        if name ~= "xmjd6_msime_short_request" and name ~= "xmjd6_msime_request_missing" then return end
+        if current:get_property(name) == "" then return end
         local input = current.input
-        if not input or #input ~= 2 then return end
-        -- Query the hidden pool directly; it must not rebuild the visible menu.
-        build_pool(input, current.composition:back(), env, true)
+        if not input or not current.composition then return end
+        -- Do not rebuild the visible menu while preparing hidden candidates.
+        local segment = current.composition:back()
+        if name == "xmjd6_msime_short_request" and #input == 2 then
+            build_pool(input, segment, env, true, false)
+        elseif name == "xmjd6_msime_request_missing" and #input >= 3 and #input <= 6 then
+            build_pool(input, segment, env, false, true)
+        end
     end)
 end
 

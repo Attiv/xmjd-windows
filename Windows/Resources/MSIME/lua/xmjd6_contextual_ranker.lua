@@ -241,6 +241,107 @@ local function learn_selection(env, context)
     end
 end
 
+local function enhanced_han_count(text)
+    local count = 0
+    if not utf8.len(text) then return 0 end
+    for _, c in utf8.codes(text) do
+        if (c >= 0x3400 and c <= 0x9fff) or (c >= 0xf900 and c <= 0xfaff)
+            or (c >= 0x20000 and c <= 0x323af) then count = count + 1
+        else return 0 end
+    end
+    return count
+end
+
+local function enhanced_filter(input, env, context, segment, code)
+    local rows = context:get_property("xmjd6_msime_scores")
+    local header, body = rows:match("^([^\n]+)\n(.*)$")
+    if header ~= context:get_property("xmjd6_msime_request_missing") or not body
+        or context:get_option("jffh") or context:get_option("mars")
+        or context:get_option("tofu") or context:get_option("embeded_cands") then
+        for candidate in input:iter() do yield(candidate) end
+        return
+    end
+    local exact, choices = {}, {}
+    local three = #code == 3
+    for row in body:gmatch("[^\n]+") do
+        local kind, text, variant, raw_score, raw_gain = row:match(
+            "^([LCM])\t([^\t]+)\t([a-z]+)\t([^\t]+)\t([^\t]+)$")
+        local score, gain = tonumber(raw_score), tonumber(raw_gain)
+        if score and gain and math.abs(score) < 100000 and math.abs(gain) < 100000 then
+            local entry = { text = text, score = score, gain = gain, kind = kind }
+            if kind == "L" and variant == code then
+                exact[text] = entry
+            elseif (kind == "C" and not three) or (kind == "M" and #code <= 5 and #variant == #code + 1
+                and (not three or variant:sub(1, 3) == code)) then
+                choices[#choices + 1] = entry
+            end
+        end
+    end
+
+    local ordered, visible = {}, {}
+    for candidate in input:iter() do
+        ordered[#ordered + 1] = candidate
+        visible[candidate.text] = true
+    end
+    local first = ordered[1]
+    local page_size = (env.engine.schema and env.engine.schema.page_size) or 5
+    local baseline = first and exact[first.text]
+    local model_safe = baseline and page_size >= 2 and (first.type == "table" or first.type == "completion"
+        or first.type == "user_table" or first.type == "candidate_order")
+    if not model_safe then
+        for _, candidate in ipairs(ordered) do yield(candidate) end
+        return
+    end
+    if not three then
+        local seen = { [first.text] = true }
+        for i = 2, #ordered do
+            local text = ordered[i].text
+            if not seen[text] and exact[text] and enhanced_han_count(text) >= 2 then
+                seen[text] = true
+                local candidate = exact[text]
+                candidate.kind = "R"
+                choices[#choices + 1] = candidate
+            end
+        end
+    end
+    local contexts = recent_context(context)
+    local margin, separation, min_gain = thresholds(context)
+    if three then separation = math.max(separation, 0.25) end
+    local eligible = {}
+    for _, item in ipairs(choices) do
+        local recommendation = item.kind ~= "C"
+        if item.text ~= first.text and (recommendation or not visible[item.text]) then
+            local preference = math.max(0, preference_count(env, code, contexts, item.text))
+            item.rank = item.score + math.min(1.05, 0.35 * math.log(1 + preference))
+            if recommendation then
+                item.rank = item.rank + math.min(3, math.max(0, item.gain)) * 0.3
+                    - (item.kind == "M" and 0.25 or 0)
+            end
+            local picks, ignores = read_feedback(env, code, item.text)
+            local needed = recommendation and math.max(0.9, margin * 0.5) or margin
+            local own_margin = math.max(three and 1.25 or 0, needed - MARGIN_PER_PICK * math.min(picks, MAX_PICK_BONUS))
+            local floor = recommendation and math.max(three and 1.0 or 0.9, min_gain) or min_gain
+            if ignores < IGNORES_TO_SUPPRESS and item.rank >= baseline.score + own_margin and item.gain >= floor then
+                eligible[#eligible + 1] = item
+            end
+        end
+    end
+    table.sort(eligible, function(a, b)
+        if a.rank ~= b.rank then return a.rank > b.rank end
+        return a.text < b.text
+    end)
+    local best, runner = eligible[1], eligible[2]
+    if best and runner and best.rank - runner.rank < separation then best = nil end
+    local label = best and (best.kind == "C" and "〔纠错〕" or "〔推荐〕")
+    if best then env.shown = { best.text, code = code } end
+    for position, candidate in ipairs(ordered) do
+        if position == 1 or not best or candidate.text ~= best.text then yield(candidate) end
+        if best and position == 1 then
+            yield(Candidate(CORRECTION_TYPE, segment.start, segment._end, best.text, label))
+        end
+    end
+end
+
 local function filter(input, env)
     local context = env.engine.context
     -- The host app installs this filter only into 键道6-family schemas; no ID check here.
@@ -268,6 +369,15 @@ local function filter(input, env)
         return
     end
 
+    local enhanced = #code >= 3 and context:get_property("xmjd6_msime_enhanced") == "1"
+    local gate = "msime2\t" .. context:get_property("xmjd6_msime_epoch") .. "\t" .. code
+    if enhanced and context:get_property("xmjd6_msime_request_missing") == gate then
+        enhanced_filter(input, env, context, segment, code)
+        return
+    elseif #code == 3 then
+        for candidate in input:iter() do yield(candidate) end
+        return
+    end
     local contexts = recent_context(context)
     local neural, alternatives, legal = model_scores(context, code)
     env.neural_scores = neural

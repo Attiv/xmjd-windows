@@ -194,7 +194,7 @@ bool paintCandidateSurface(Graphics& graphics, POINT origin, const std::wstring&
                      isSelected ? selectedText : textColor, cursor, baseline,
                      static_cast<REAL>(textWidth), rowHeight)) paintedCandidate = true;
         cursor += textWidth;
-        if (style.showComments && !items[index].comment.empty()) {
+        if (!items[index].comment.empty() && (style.showComments || items[index].comment == L"〔推荐〕")) {
             cursor += metrics.commentGap;
             const Color comment = fiesta && isSelected
                 ? pairColor(style.decoration->selectedText, dark, opacity * 0.82)
@@ -234,7 +234,7 @@ bool paintOpaqueCandidateSurface(HDC dc, const RECT& client, const std::wstring&
         std::wstring text;
         if (style.showLabels && !item.label.empty()) text = item.label + L" ";
         text += item.text;
-        if (style.showComments && !item.comment.empty()) text += L"  " + item.comment;
+        if (!item.comment.empty() && (style.showComments || item.comment == L"〔推荐〕")) text += L"  " + item.comment;
         if (!text.empty() &&
             DrawTextW(dc, text.data(), static_cast<int>(text.size()), &row,
                       DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX | DT_END_ELLIPSIS) > 0) {

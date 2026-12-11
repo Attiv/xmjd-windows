@@ -199,6 +199,81 @@ void testCorrection(RimeRuntime& runtime, const std::filesystem::path& root, std
     runtime.destroySession(corrected);
 }
 
+void testEnhancedCorrection(RimeRuntime& runtime, const std::filesystem::path& root) {
+    const auto previous = xmjd::loadCorrectionPreferences(root);
+    auto prefs = xmjd::CorrectionPreferences{};
+    require(!prefs.enhanced, "enhanced correction must be opt-in");
+    const auto session = runtime.createSession();
+    require(runtime.correctionAvailable(session), "enhanced correction requires a compatible Rime and local model");
+    auto spell = [&](std::string_view code) {
+        Snapshot state;
+        for (const unsigned char key : code) {
+            require(runtime.processKey(session, key, 0), "enhanced fixture key not handled");
+            state = runtime.snapshot(session);
+        }
+        return state;
+    };
+    auto settle = [&](Snapshot first) {
+        for (unsigned i = 0; i < 120; ++i) {
+            auto updated = runtime.refreshCandidates(session);
+            if (!updated) return first;
+            if (!updated->correctionPending) return *updated;
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        }
+        throw std::runtime_error("enhanced model did not finish");
+    };
+    auto countBadge = [](const Snapshot& state, std::string_view text) {
+        return std::count_if(state.candidates.begin(), state.candidates.end(), [&](const auto& candidate) {
+            return candidate.text == text && candidate.comment == "〔推荐〕";
+        });
+    };
+    const auto clear = [&] { runtime.cancel(session); (void)runtime.snapshot(session); };
+
+    require(xmjd::saveCorrectionPreferences(root, prefs), "could not write isolated default preferences");
+    runtime.setCorrectionContext(session, "好热啊，我想喝点");
+    auto plain = spell("xbk");
+    require(!plain.correctionPending && !plain.candidates.empty() && plain.candidates[0].text == "想不开" &&
+            countBadge(plain, "星巴克") == 0, "default OFF should preserve original short code: " + describe(plain));
+    clear();
+    prefs.enhanced = true;
+    require(xmjd::saveCorrectionPreferences(root, prefs) && xmjd::loadCorrectionPreferences(root).enhanced,
+            "enhanced option persisted incorrectly");
+    for (const auto* context : {"好热啊，我想喝点", "好热啊,我想喝点"}) {
+        runtime.setCorrectionContext(session, context);
+        auto initial = spell("xbk");
+        require(initial.correctionPending && !initial.candidates.empty() && initial.candidates[0].text == "想不开" &&
+                countBadge(initial, "星巴克") == 0 && initial.commitText.empty(),
+                "during typing the ordinary first option must remain untouched: " + describe(initial));
+        auto enhanced = settle(initial);
+        require(enhanced.rawInput == "xbk" && enhanced.commitText.empty() && enhanced.candidates.size() >= 2 &&
+                enhanced.candidates[0].text == "想不开" && enhanced.candidates[1].text == "星巴克" &&
+                enhanced.candidates[1].comment == "〔推荐〕" && countBadge(enhanced, "星巴克") == 1,
+                "offline model did not place the real suffix in second place: " + describe(enhanced));
+        require(runtime.selectCandidate(session, 1) && runtime.snapshot(session).commitText == "星巴克",
+                "explicit selection did not commit the recommended word");
+        clear();
+    }
+    for (const auto* context : {"他受到打击，怎么都", "好热啊", "热"}) {
+        runtime.setCorrectionContext(session, context);
+        auto result = settle(spell("xbk"));
+        require(!result.candidates.empty() && result.candidates[0].text == "想不开" &&
+                countBadge(result, "星巴克") == 0, "model ignored context/short-code confidence");
+        clear();
+    }
+    runtime.setCorrectionContext(session, "好热啊，我想喝点");
+    require(spell("xbk").correctionPending, "short request was not armed");
+    clear();
+    require(!runtime.refreshCandidates(session), "canceled composition returned stale scores");
+
+    runtime.setCorrectionContext(session, "今天真冷啊，我想吃");
+    auto exact = settle(spell("fswt"));
+    require(!exact.candidates.empty() && exact.candidates[0].text == "炸串" &&
+            countBadge(exact, "炸串") == 0, "same bundled code should not duplicate its first word");
+    clear();
+    runtime.destroySession(session);
+    require(xmjd::saveCorrectionPreferences(root, previous), "unable to restore test preferences");
+}
+
 void testSingleCharacterCorrection(RimeRuntime& runtime, const std::filesystem::path& root) {
     const auto session = runtime.createSession();
     require(runtime.correctionAvailable(session), "单字纠错缺少模型");
@@ -624,6 +699,7 @@ void testRuntime(const std::filesystem::path& hostDirectory, const std::filesyst
     // The bundled dictionary has 岱山 at dhef; the Mac demo uses a newer dictionary.
     testCorrection(runtime, root, "dhef", 50, "dhsfa");
     stage = "两码单字：默认关闭、等待期间可上屏、第三键撤回和停顿后提示";
+    testEnhancedCorrection(runtime, root);
     testSingleCharacterCorrection(runtime, root);
 
     stage = "切换拼音方案、重新部署并验证真实拼音候选";

@@ -15,6 +15,8 @@ std::unordered_set<std::string> installHooks(const std::filesystem::path& compil
     const std::filesystem::path& resources);
 
 bool validCode(std::string_view code) noexcept;
+bool enhancedCode(std::string_view code) noexcept;
+bool hasChineseContext(std::string_view text);
 std::string trailingContext(std::string_view text);
 
 class Worker {
