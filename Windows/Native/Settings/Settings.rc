@@ -185,7 +185,7 @@ BEGIN
     AUTOCHECKBOX    "单字纠错（两码，实验性）", IDC_CORRECTION_SINGLE_CHARACTER, 12, 117, 210, 13, WS_TABSTOP
     LTEXT           "仅在两码停顿且把握较高时提示，不影响继续输入或顶屏。", -1, 12, 133, 266, 11, SS_NOPREFIX
     AUTOCHECKBOX    "增强纠错", IDC_CORRECTION_ENHANCED, 12, 150, 190, 13, WS_TABSTOP
-    LTEXT           "只用本机模型。三键停顿约 150 ms，只补末键；有把握时在次选标〔推荐〕，不改首选或自动上屏。", -1, 12, 167, 266, 21, SS_NOPREFIX
+    LTEXT           "支持二至六码。只用本机模型；有把握时在次选标〔推荐〕，不改首选，不自动上屏。", -1, 12, 167, 266, 21, SS_NOPREFIX
     PUSHBUTTON      "清除学习记录…", IDC_CORRECTION_RESET, 12, 192, 80, 14
     DEFPUSHBUTTON   "保存", IDOK, 175, 192, 49, 14
     PUSHBUTTON      "取消", IDCANCEL, 229, 192, 49, 14

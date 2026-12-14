@@ -262,7 +262,18 @@ local function enhanced_filter(input, env, context, segment, code)
         return
     end
     local exact, choices = {}, {}
-    local three = #code == 3
+    local short = #code <= 3
+    local single_typos = #code == 2 and context:get_property("xmjd6_msime_short_request")
+        == context:get_property("xmjd6_msime_epoch") .. "\t" .. code
+    local function valid_missing(variant)
+        if #variant <= #code or #variant > 6 then return false end
+        if variant:sub(1, #code) == code then return true end
+        if short or #variant ~= #code + 1 then return false end
+        for i = 1, #variant do
+            if variant:sub(1, i - 1) .. variant:sub(i + 1) == code then return true end
+        end
+        return false
+    end
     for row in body:gmatch("[^\n]+") do
         local kind, text, variant, raw_score, raw_gain = row:match(
             "^([LCM])\t([^\t]+)\t([a-z]+)\t([^\t]+)\t([^\t]+)$")
@@ -271,8 +282,8 @@ local function enhanced_filter(input, env, context, segment, code)
             local entry = { text = text, score = score, gain = gain, kind = kind }
             if kind == "L" and variant == code then
                 exact[text] = entry
-            elseif (kind == "C" and not three) or (kind == "M" and #code <= 5 and #variant == #code + 1
-                and (not three or variant:sub(1, 3) == code)) then
+            elseif (kind == "C" and (not short or single_typos)) or
+                (kind == "M" and valid_missing(variant)) then
                 choices[#choices + 1] = entry
             end
         end
@@ -292,21 +303,15 @@ local function enhanced_filter(input, env, context, segment, code)
         for _, candidate in ipairs(ordered) do yield(candidate) end
         return
     end
-    if not three then
-        local seen = { [first.text] = true }
-        for i = 2, #ordered do
-            local text = ordered[i].text
-            if not seen[text] and exact[text] and enhanced_han_count(text) >= 2 then
-                seen[text] = true
-                local candidate = exact[text]
-                candidate.kind = "R"
-                choices[#choices + 1] = candidate
-            end
+    for text, candidate in pairs(exact) do
+        if text ~= first.text and enhanced_han_count(text) >= 2 then
+            candidate.kind = "R"
+            choices[#choices + 1] = candidate
         end
     end
     local contexts = recent_context(context)
     local margin, separation, min_gain = thresholds(context)
-    if three then separation = math.max(separation, 0.25) end
+    if short then separation = math.max(separation, 0.25) end
     local eligible = {}
     for _, item in ipairs(choices) do
         local recommendation = item.kind ~= "C"
@@ -319,8 +324,10 @@ local function enhanced_filter(input, env, context, segment, code)
             end
             local picks, ignores = read_feedback(env, code, item.text)
             local needed = recommendation and math.max(0.9, margin * 0.5) or margin
-            local own_margin = math.max(three and 1.25 or 0, needed - MARGIN_PER_PICK * math.min(picks, MAX_PICK_BONUS))
-            local floor = recommendation and math.max(three and 1.0 or 0.9, min_gain) or min_gain
+            local hard_margin = (short and (recommendation and 1.25 or 4.6)) or 0
+            local own_margin = math.max(hard_margin, needed - MARGIN_PER_PICK * math.min(picks, MAX_PICK_BONUS))
+            local floor = recommendation and math.max(short and 1.0 or 0.9, min_gain)
+                or (short and math.max(1.5, min_gain) or min_gain)
             if ignores < IGNORES_TO_SUPPRESS and item.rank >= baseline.score + own_margin and item.gain >= floor then
                 eligible[#eligible + 1] = item
             end
@@ -331,7 +338,10 @@ local function enhanced_filter(input, env, context, segment, code)
         return a.text < b.text
     end)
     local best, runner = eligible[1], eligible[2]
-    if best and runner and best.rank - runner.rank < separation then best = nil end
+    if best and runner then
+        local required_lead = short and best.kind == "C" and math.max(separation, math.log(2)) or separation
+        if best.rank - runner.rank < required_lead then best = nil end
+    end
     local label = best and (best.kind == "C" and "〔纠错〕" or "〔推荐〕")
     if best then env.shown = { best.text, code = code } end
     for position, candidate in ipairs(ordered) do
@@ -362,19 +372,18 @@ local function filter(input, env)
         return
     end
 
-    if context:get_property("xmjd6_context_features_enabled") ~= "1"
-        or (short and context:get_property("xmjd6_msime_short_request") ~=
-            context:get_property("xmjd6_msime_epoch") .. "\t" .. code) then
+    if context:get_property("xmjd6_context_features_enabled") ~= "1" then
         for candidate in input:iter() do yield(candidate) end
         return
     end
 
-    local enhanced = #code >= 3 and context:get_property("xmjd6_msime_enhanced") == "1"
+    local enhanced = #code >= 2 and context:get_property("xmjd6_msime_enhanced") == "1"
     local gate = "msime2\t" .. context:get_property("xmjd6_msime_epoch") .. "\t" .. code
     if enhanced and context:get_property("xmjd6_msime_request_missing") == gate then
         enhanced_filter(input, env, context, segment, code)
         return
-    elseif #code == 3 then
+    elseif #code == 3 or (short and context:get_property("xmjd6_msime_short_request") ~=
+        context:get_property("xmjd6_msime_epoch") .. "\t" .. code) then
         for candidate in input:iter() do yield(candidate) end
         return
     end

@@ -90,6 +90,16 @@ void verifyWorker(const fs::path& resources) {
         !score("msime2\t1\taabc\nL\t岱山\taabc\nC\t带伞\txyz").empty() ||
         !score("msime2\t1\tgh\nL\t红\tgh\nC\t月\tg").empty())
         throw std::runtime_error("Worker did not enforce the exact one-key deletion rule");
+    for (const std::string code : {"gy", "gyx", "gyxb", "gyxbv", "gyxbvo"}) {
+        const auto kind = code.size() == 6 ? "L" : "M";
+        const auto candidate = std::string("\n") + kind + "\t攻心\tgyxbvo";
+        const auto result = score("msime2\t1\t" + code + "\nL\t工薪\t" + code + candidate);
+        if (result.find(candidate + "\t") == std::string::npos)
+            throw std::runtime_error("Worker rejected a valid hidden prefix or homocode");
+    }
+    if (!score("msime2\t1\tgy\nL\t工薪\tgy\nM\t攻心\tzzxbvo").empty() ||
+        !score("msime2\t1\tgyxb\nL\t工薪\tgyxb\nM\t攻心\tgyxbvoo").empty())
+        throw std::runtime_error("Worker accepted an unrelated or overlong completion");
 }
 } // namespace
 

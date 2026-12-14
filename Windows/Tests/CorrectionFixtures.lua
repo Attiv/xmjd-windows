@@ -116,7 +116,7 @@ do
     Component = { TableTranslator = function()
         return { query = function(self, code)
             queried[#queried + 1] = code
-            assert(not self.enable_completion, "three keys must use exact dictionary lookup")
+            assert(code == "xbk" or not self.enable_completion, "legacy one-key lookup must be exact")
             if code == "xbk" then return candidates({ Candidate("table", 0, 3, "想不开") }) end
             if code == "xbko" then return candidates({ Candidate("table", 0, 4, "星巴克") }) end
             if code == "xabk" then error("three keys must not insert an interior letter") end
@@ -147,4 +147,52 @@ do
     properties.xmjd6_msime_request_missing = ""
     assert(filter(env, ordinary) == "想不开|其它词|星巴克|星巴克", "an expired request must not alter candidates")
     ranker.fini(env)
+end
+
+
+-- Use the same full-code fixture at each typed length. With six keys the
+-- recommendation is an exact homocode intentionally absent from the menu.
+for _, code in ipairs({ "gy", "gyx", "gyxb", "gyxbv", "gyxbvo" }) do
+    local env, context, segment, properties = fixture(code)
+    local full, lookups = "gyxbvo", 0
+    Component = { TableTranslator = function()
+        return { query = function(self, requested)
+            lookups = lookups + 1
+            if requested ~= code then return end
+            local rows = { Candidate("table", 0, #code, "工薪") }
+            for i = 1, 20 do rows[#rows + 1] = Candidate("table", 0, #code, "低权词" .. i) end
+            if code == full then rows[#rows + 1] = Candidate("table", 0, #code, "攻心")
+            elseif self.enable_completion then
+                rows[#rows + 1] = Candidate("completion", 0, #code, "攻心", "~" .. full:sub(#code + 1))
+                rows[#rows + 1] = Candidate("completion", 0, #code, "超出六键", "~abcdefgh")
+            end
+            return candidates(rows)
+        end }
+    end }
+    translator.init(env)
+    translator.func(code, segment, env)
+    local original_pool = properties.xmjd6_msime_pool or ""
+    assert(not original_pool:find("攻心", 1, true), "disabled feature exposed hidden candidate")
+    assert(#code > 3 or lookups == 0, "short code did work before its pause")
+    properties.xmjd6_msime_enhanced = "1"
+    properties.xmjd6_msime_request_missing = "msime2\t19\t" .. code
+    context.property_update_notifier.callback(context, "xmjd6_msime_request_missing")
+    local kind = code == full and "L" or "M"
+    assert(properties.xmjd6_msime_pool:find("\n" .. kind .. "\t攻心\t" .. full, 1, true), code .. ": missing hidden row")
+    assert(not properties.xmjd6_msime_pool:find("超出六键", 1, true))
+    ranker.init(env)
+    local rows = { Candidate("table", 0, #code, "工薪"), Candidate("table", 0, #code, "原次选") }
+    local scored = "L\t工薪\t" .. code .. "\t-10\t0\n" .. kind .. "\t攻心\t" .. full
+    score(properties, code, scored .. "\t-9.9\t0")
+    assert(filter(env, rows) == "工薪|原次选", "weak model signal changed the candidate list")
+    score(properties, code, scored .. "\t-1\t6")
+    local out = {}
+    yield = function(candidate) out[#out + 1] = candidate end
+    ranker.func(candidates(rows), env)
+    assert(#out == 3 and out[1] == rows[1] and out[2].text == "攻心"
+        and out[2].comment == "〔推荐〕" and out[3] == rows[2], code .. ": original ordering or recommendation failed")
+    properties.xmjd6_msime_request_missing = "msime2\t18\t" .. code
+    assert(filter(env, rows) == "工薪|原次选", code .. ": expired lease returned recommendation")
+    ranker.fini(env)
+    translator.fini(env)
 end

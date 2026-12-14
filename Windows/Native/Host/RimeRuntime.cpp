@@ -1101,7 +1101,7 @@ void RimeRuntime::setCorrectionContext(std::uint64_t session, std::string_view t
 
 namespace {
 constexpr ULONGLONG kShortCorrectionPauseMs = 250;
-constexpr ULONGLONG kEnhancedThreeCodePauseMs = 150;
+constexpr ULONGLONG kEnhancedShortCodePauseMs = 150;
 constexpr ULONGLONG kEnhancedLongCodePauseMs = 35;
 }
 
@@ -1109,9 +1109,9 @@ bool RimeRuntime::correctionEligible(const Session& state, const Snapshot& snaps
     return correctionWorker_ && snapshot.correctionAvailable && !state.precedingText.empty() && !snapshot.asciiMode &&
            snapshot.page == 0 && snapshot.highlightedIndex == 0 &&
            correction::validCode(snapshot.rawInput) && !snapshot.candidates.empty() &&
-           (snapshot.rawInput.size() != 2 || state.singleCharacter) &&
-           (snapshot.rawInput.size() != 3 || (state.enhanced && state.hasChineseContext &&
-               correction::enhancedCode(snapshot.rawInput)));
+           (snapshot.rawInput.size() >= 4 ||
+               (snapshot.rawInput.size() == 2 && state.singleCharacter) ||
+               (state.enhanced && state.hasChineseContext && correction::enhancedCode(snapshot.rawInput)));
 }
 
 void RimeRuntime::cancelShortCorrection(Session& state) noexcept {
@@ -1153,8 +1153,9 @@ void RimeRuntime::queueCorrection(Session& state, Snapshot& snapshot) noexcept {
                 state.pendingPool.clear();
                 state.correction = {};
                 state.shortCode = snapshot.rawInput;
-                const auto delay = length == 2 ? kShortCorrectionPauseMs :
-                    length == 3 ? kEnhancedThreeCodePauseMs : kEnhancedLongCodePauseMs;
+                const auto delay = length <= 3
+                    ? (enhanced ? kEnhancedShortCodePauseMs : kShortCorrectionPauseMs)
+                    : kEnhancedLongCodePauseMs;
                 state.shortReadyAt = GetTickCount64() + delay;
             }
             if (state.shortReadyAt) {
@@ -1191,12 +1192,13 @@ std::optional<Snapshot> RimeRuntime::refreshCandidates(std::uint64_t session) {
             state->shortReadyAt = 0;
             api_->set_property(state->id, "xmjd6_msime_pool", "");
             const auto gate = std::to_string(state->correctionEpoch) + "\t" + state->shortCode;
-            if (state->shortCode.size() == 2) {
+            // A retyped spelling may share the epoch. Invalidate its old response
+            // before granting either hidden lookup lease.
+            api_->set_property(state->id, "xmjd6_msime_scores", "");
+            if (state->shortCode.size() == 2 && state->singleCharacter) {
                 api_->set_property(state->id, "xmjd6_msime_short_request", gate.c_str());
-            } else {
-                // A retyped short spelling can share the same context epoch. Drop
-                // the old response before granting permission to build its new pool.
-                api_->set_property(state->id, "xmjd6_msime_scores", "");
+            }
+            if (state->enhanced && state->hasChineseContext && correction::enhancedCode(state->shortCode)) {
                 const auto request = "msime2\t" + gate;
                 api_->set_property(state->id, "xmjd6_msime_request_missing", request.c_str());
             }

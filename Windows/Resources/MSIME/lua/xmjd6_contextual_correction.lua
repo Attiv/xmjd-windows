@@ -15,6 +15,7 @@ local MAX_POOL = 96
 local MAX_LEGAL = 5
 local MAX_INSPECTED = 12
 local MAX_ENHANCED_LEGAL = 12
+local PREFIX_INSPECTION_LIMIT = MAX_POOL * 2
 local SHORT_MISSING_SLOTS = 24
 local LETTERS = "abcdefghijklmnopqrstuvwxyz"
 local MISSING_SLOTS = 40
@@ -104,11 +105,10 @@ local function is_han_phrase(text)
     return true
 end
 
-local function omissions(input, segment, env, seen_text, terminal_only)
+local function omissions(input, segment, env, seen_text, terminal_only, deadline)
     local groups, seen_code = {}, {}
     local tables = exact_tables(env)
     if #tables == 0 then return groups end
-    local deadline = os.clock() + MISSING_SECONDS
     local lookups = 0
     -- Three-code words only try a final key. Longer codes still check the
     -- final gap first and then all interior gaps while the budget lasts.
@@ -152,7 +152,7 @@ end
 local function build_pool(input, segment, env, short, enhanced)
     local context = env.engine.context
     -- The host app installs this translator only into 键道6-family schemas; no ID check here.
-    if not input or not segment or (not short and #input < (enhanced and 3 or 4)) or #input > 6
+    if not input or not segment or #input < (enhanced and 2 or (short and 2 or 4)) or #input > 6
         or not input:match("^[a-z]+$") or not segment:has_tag("abc")
         or segment.start ~= 0 or segment._end ~= #input
         or context:get_property("xmjd6_context_features_enabled") ~= "1" then
@@ -167,13 +167,14 @@ local function build_pool(input, segment, env, short, enhanced)
     end
     local header = "msime2\t" .. epoch .. "\t" .. input
     local three_code = #input == 3
+    local legacy_two_code = #input == 2 and context:get_property("xmjd6_msime_short_request") == epoch .. "\t" .. input
     if enhanced and (context:get_property("xmjd6_msime_enhanced") ~= "1"
         or context:get_property("xmjd6_msime_request_missing") ~= header
-        or not has_two_han_context(context) or (three_code and input:match("^[avuio]"))) then return end
+        or not has_two_han_context(context) or (#input <= 3 and input:match("^[avuio]"))) then return end
     -- A delayed enhanced request can replace the ordinary pool for this code.
     if not enhanced and context:get_property("xmjd6_msime_pool"):sub(1, #header + 1) == header .. "\n" then return end
     local lines = { header }
-    local translator = (short or three_code) and env.exact_translator or env.translator
+    local translator = short and env.exact_translator or env.translator
     local seen, count = {}, 0
     local function append(kind, text, code)
         if count >= MAX_POOL or seen[text] then return end
@@ -182,19 +183,36 @@ local function build_pool(input, segment, env, short, enhanced)
         lines[#lines + 1] = kind .. "\t" .. text .. "\t" .. code
     end
     local function add_missing(groups, limit)
-        for depth = 1, MISSING_MAX_INSPECTED * MISSING_MAX_TABLES do
+        for depth = 1, MAX_POOL do
             local found = false
             for _, group in ipairs(groups) do
                 local text = group.hits[depth]
                 if text then
                     found = true
-                    if count < limit then append("M", text, group.code) end
+                    if count < limit then append("M", text, group.code or group.codes[depth]) end
                 end
             end
             if not found or count >= limit then break end
         end
     end
-    local legal_limit = enhanced and not three_code and MAX_ENHANCED_LEGAL or MAX_LEGAL
+    local legal_limit = enhanced and (#input == 6 and 72 or MAX_ENHANCED_LEGAL) or MAX_LEGAL
+    local groups, by_length, prefix_words = {}, {}, {}
+    local deadline = enhanced and (os.clock() + MISSING_SECONDS)
+    local function remember_completion(candidate)
+        local suffix = (candidate.comment or ""):match("^~?([a-z]+)$")
+        if not suffix or #input + #suffix > 6 or seen[candidate.text] or
+            prefix_words[candidate.text] or not is_han_phrase(candidate.text) then return end
+        local code = input .. suffix
+        local group = by_length[#code]
+        if not group then
+            group = { hits = {}, codes = {} }
+            by_length[#code] = group
+            groups[#groups + 1] = group
+        end
+        prefix_words[candidate.text] = true
+        group.hits[#group.hits + 1] = candidate.text
+        group.codes[#group.codes + 1] = code
+    end
     local completion_baseline
     local existing = translator:query(input, segment)
     if existing then
@@ -204,29 +222,39 @@ local function build_pool(input, segment, env, short, enhanced)
             if supported(candidate, short) then
                 if enhanced and candidate.type == "completion" then
                     completion_baseline = completion_baseline or candidate.text
-                else
+                    remember_completion(candidate)
+                elseif count < legal_limit then
                     append("L", candidate.text, input)
                 end
             end
-            if count >= legal_limit or (short and inspected >= MAX_INSPECTED)
-                or (enhanced and inspected >= MAX_ENHANCED_LEGAL * 2) then break end
+            if (not enhanced and (count >= legal_limit or (short and inspected >= MAX_INSPECTED)))
+                or (enhanced and (inspected >= PREFIX_INSPECTION_LIMIT or os.clock() >= deadline
+                    or (#input == 6 and count >= legal_limit))) then break end
         end
     end
-    if enhanced and count < legal_limit then
+    if enhanced then
         local tables = exact_tables(env)
+        -- Query index-backed sources, never enumerate possible two-to-four-key endings.
         for index = 2, #tables do
-            local translation = tables[index]:query(input, segment)
-            if translation then
+            if os.clock() >= deadline then break end
+            local source = tables[index]
+            source.enable_completion = true
+            local ok, translation = pcall(source.query, source, input, segment)
+            source.enable_completion = false
+            if ok and translation then
                 local inspected = 0
                 for candidate in translation:iter() do
-                    if supported(candidate, false) and candidate.type ~= "completion" then append("L", candidate.text, input) end
+                    if supported(candidate, false) then
+                        if candidate.type == "completion" then remember_completion(candidate)
+                        elseif count < legal_limit then append("L", candidate.text, input) end
+                    end
                     inspected = inspected + 1
-                    if count >= legal_limit or inspected >= MAX_INSPECTED then break end
+                    if inspected >= PREFIX_INSPECTION_LIMIT or os.clock() >= deadline
+                        or (#input == 6 and count >= legal_limit) then break end
                 end
             end
-            if count >= legal_limit then break end
         end
-        if not three_code and count == 0 and completion_baseline then append("L", completion_baseline, input) end
+        if #input >= 4 and count == 0 and completion_baseline then append("L", completion_baseline, input) end
     end
     -- A hidden pool must never turn a spelling with no normal candidate into an
     -- automatic first choice. At least one legal baseline is required for scoring.
@@ -235,11 +263,20 @@ local function build_pool(input, segment, env, short, enhanced)
         return
     end
     local legal_count = count
-    if three_code then
-        add_missing(omissions(input, segment, env, seen, true), math.min(MAX_POOL, legal_count + SHORT_MISSING_SLOTS))
-        context:set_property("xmjd6_msime_pool", count > legal_count and table.concat(lines, "\n") or "")
+    if enhanced and #input <= 5 then
+        -- Keep the pre-existing one-omission path, including rare exact suffixes.
+        local excluded = setmetatable({}, { __index = function(_, text) return seen[text] or prefix_words[text] end })
+        local omission_deadline = #input <= 3 and (os.clock() + MISSING_SECONDS) or deadline
+        for _, group in ipairs(omissions(input, segment, env, excluded, #input <= 3, omission_deadline)) do
+            groups[#groups + 1] = group
+        end
+    end
+    if three_code or (#input == 2 and enhanced and not legacy_two_code) then
+        add_missing(groups, math.min(MAX_POOL, legal_count + SHORT_MISSING_SLOTS))
+        context:set_property("xmjd6_msime_pool", (count > legal_count or legal_count > 1) and table.concat(lines, "\n") or "")
         return
     end
+    local single_typos = short or #input == 2
     local codes, seen_codes = {}, {}
     local function add_code(code, exact)
         if seen_codes[code] then return end
@@ -250,18 +287,18 @@ local function build_pool(input, segment, env, short, enhanced)
     for position = 1, #input do
         local neighbors = NEIGHBORS[input:sub(position, position)] or ""
         for index = 1, #neighbors do
-            add_code(input:sub(1, position - 1) .. neighbors:sub(index, index) .. input:sub(position + 1), short)
+            add_code(input:sub(1, position - 1) .. neighbors:sub(index, index) .. input:sub(position + 1), single_typos)
         end
     end
     for position = 1, #input - 1 do
         local left, right = input:sub(position, position), input:sub(position + 1, position + 1)
         if left ~= right then
-            add_code(input:sub(1, position - 1) .. right .. left .. input:sub(position + 2), short)
+            add_code(input:sub(1, position - 1) .. right .. left .. input:sub(position + 2), single_typos)
         end
     end
     -- Removing an extra key must yield a complete code, not more predictions.
     -- Two-key single-character correction never tries a one-letter code.
-    if not short then
+    if not single_typos then
         for position = 1, #input do
             add_code(input:sub(1, position - 1) .. input:sub(position + 1), true)
         end
@@ -277,7 +314,7 @@ local function build_pool(input, segment, env, short, enhanced)
                 inspected = inspected + 1
                 -- The full code, or one key short of it (still typing, like bwwl -> bwwlo).
                 -- Longer completions are guesses about keys not yet typed, not typo fixes.
-                if supported(candidate, short) and (candidate.type ~= "completion"
+                if supported(candidate, single_typos) and (candidate.type ~= "completion"
                     or (not variant.exact and #((candidate.comment or ""):gsub("[^a-z]", "")) <= 1)) then
                     hits[#hits + 1] = candidate.text
                 end
@@ -288,7 +325,6 @@ local function build_pool(input, segment, env, short, enhanced)
     end
     -- Round-robin prevents one code's many completions from consuming the pool
     -- before the other variants are checked; the model ranks what gets in.
-    local groups = enhanced and #input <= 5 and omissions(input, segment, env, seen, false) or {}
     local reserved = {}
     local neighbor_limit = #groups > 0 and math.max(legal_count, MAX_POOL - MISSING_SLOTS) or MAX_POOL
     for _, group in ipairs(groups) do
@@ -335,7 +371,7 @@ local function init(env)
         local segment = current.composition:back()
         if name == "xmjd6_msime_short_request" and #input == 2 then
             build_pool(input, segment, env, true, false)
-        elseif name == "xmjd6_msime_request_missing" and #input >= 3 and #input <= 6 then
+        elseif name == "xmjd6_msime_request_missing" and #input >= 2 and #input <= 6 then
             build_pool(input, segment, env, false, true)
         end
     end)

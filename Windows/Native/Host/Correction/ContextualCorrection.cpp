@@ -134,9 +134,9 @@ std::string format(float v) {
 bool validVariant(std::string_view typed, std::string_view variant, std::string_view kind) {
     if (kind == "L") return variant == typed;
     if (kind == "M") {
-        if (!enhancedCode(typed) || typed.size() > 5 || !validCode(variant) ||
-            variant.size() != typed.size() + 1) return false;
-        if (typed.size() == 3) return variant.substr(0, typed.size()) == typed;
+        if (!enhancedCode(typed) || !validCode(variant) || variant.size() <= typed.size()) return false;
+        if (variant.substr(0, typed.size()) == typed) return true;
+        if (typed.size() < 4 || variant.size() != typed.size() + 1) return false;
         const auto [variantMismatch, typedMismatch] = std::mismatch(
             variant.begin(), variant.end(), typed.begin(), typed.end());
         return std::equal(variantMismatch + 1, variant.end(), typedMismatch, typed.end());
@@ -159,7 +159,7 @@ bool validCode(std::string_view code) noexcept {
 }
 
 bool enhancedCode(std::string_view code) noexcept {
-    return code.size() >= 3 && validCode(code) &&
+    return validCode(code) &&
            (code.size() > 3 || std::string_view("avuio").find(code.front()) == code.npos);
 }
 
@@ -295,7 +295,8 @@ struct Worker::Impl {
             if (fields.size() != 3 || (i == 1 && fields[0] != "L") ||
                 !validVariant(head[2], fields[2], fields[0])) return {};
             auto codes = scalars(fields[1]);
-            if (head[2].size() == 2 && codes.size() != 1) return {};
+            if (fields[0] == "M" && !hasChineseContext(context)) return {};
+            if (head[2].size() == 2 && fields[0] == "C" && codes.size() != 1) return {};
             std::vector<int32_t> body;
             for (auto c : codes) {
                 if (c < 0x20 || (c >= 0x7f && c <= 0x9f)) return {};
