@@ -263,6 +263,17 @@ local function build_pool(input, segment, env, short, enhanced)
         return
     end
     local legal_count = count
+    if enhanced and three_code then
+        -- Give the legacy bounded exact-suffix pool first access to its slots.
+        -- Prefix results may be crowded or have multiple codes for the same word.
+        local cap = math.min(MAX_POOL, legal_count + SHORT_MISSING_SLOTS)
+        add_missing(omissions(input, segment, env, seen, true, os.clock() + MISSING_SECONDS), cap)
+        -- Keep independent headroom for multi-key completions without displacing
+        -- legacy suffix candidates or increasing either lookup deadline.
+        add_missing(groups, math.min(MAX_POOL, count + 12))
+        context:set_property("xmjd6_msime_pool", (count > legal_count or legal_count > 1) and table.concat(lines, "\n") or "")
+        return
+    end
     if enhanced and #input <= 5 then
         -- Keep the pre-existing one-omission path, including rare exact suffixes.
         local excluded = setmetatable({}, { __index = function(_, text) return seen[text] or prefix_words[text] end })

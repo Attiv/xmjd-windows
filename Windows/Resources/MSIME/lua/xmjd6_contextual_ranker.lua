@@ -279,7 +279,7 @@ local function enhanced_filter(input, env, context, segment, code)
             "^([LCM])\t([^\t]+)\t([a-z]+)\t([^\t]+)\t([^\t]+)$")
         local score, gain = tonumber(raw_score), tonumber(raw_gain)
         if score and gain and math.abs(score) < 100000 and math.abs(gain) < 100000 then
-            local entry = { text = text, score = score, gain = gain, kind = kind }
+            local entry = { text = text, score = score, gain = gain, kind = kind, variant = variant }
             if kind == "L" and variant == code then
                 exact[text] = entry
             elseif (kind == "C" and (not short or single_typos)) or
@@ -337,11 +337,25 @@ local function enhanced_filter(input, env, context, segment, code)
         if a.rank ~= b.rank then return a.rank > b.rank end
         return a.text < b.text
     end)
-    local best, runner = eligible[1], eligible[2]
-    if best and runner then
+    local function clear_winner(best, runner)
+        if not best or not runner then return best end
         local required_lead = short and best.kind == "C" and math.max(separation, math.log(2)) or separation
-        if best.rank - runner.rank < required_lead then best = nil end
+        if best.rank - runner.rank >= required_lead then return best end
     end
+    local best
+    if #code == 3 then
+        -- Preserve a confident result from the original one-final-key path.
+        -- Newly admitted homocodes and longer prefixes are a fallback.
+        local legacy, runner
+        for _, entry in ipairs(eligible) do
+            if entry.kind == "M" and #entry.variant == 4 then
+                if legacy then runner = entry; break end
+                legacy = entry
+            end
+        end
+        best = clear_winner(legacy, runner)
+    end
+    best = best or clear_winner(eligible[1], eligible[2])
     local label = best and (best.kind == "C" and "〔纠错〕" or "〔推荐〕")
     if best then env.shown = { best.text, code = code } end
     for position, candidate in ipairs(ordered) do

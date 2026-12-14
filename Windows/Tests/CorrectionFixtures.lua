@@ -117,7 +117,13 @@ do
         return { query = function(self, code)
             queried[#queried + 1] = code
             assert(code == "xbk" or not self.enable_completion, "legacy one-key lookup must be exact")
-            if code == "xbk" then return candidates({ Candidate("table", 0, 3, "想不开") }) end
+            if code == "xbk" then
+                local rows = { Candidate("table", 0, 3, "想不开") }
+                for index = 1, 30 do
+                    rows[#rows + 1] = Candidate("completion", 0, 3, "星" .. utf8.char(0x4e00 + index), "~abc")
+                end
+                return candidates(rows)
+            end
             if code == "xbko" then return candidates({ Candidate("table", 0, 4, "星巴克") }) end
             if code == "xabk" then error("three keys must not insert an interior letter") end
         end }
@@ -129,6 +135,8 @@ do
     properties.xmjd6_msime_request_missing = "msime2\t19\txbk"
     context.property_update_notifier.callback(context, "xmjd6_msime_request_missing")
     assert(properties.xmjd6_msime_pool:find("\nM\t星巴克\txbko", 1, true), "real one-key suffix not queried")
+    assert(properties.xmjd6_msime_pool:find("\nM\t星" .. utf8.char(0x4e01) .. "\txbkabc", 1, true),
+        "longer completions should still have room")
     for _, code in ipairs(queried) do
         assert(code == "xbk" or code:match("^xbk[a-z]$"), "nonterminal lookup on short code")
     end
@@ -138,6 +146,7 @@ do
     local ordinary = { Candidate("table", 0, 3, "想不开"), Candidate("table", 0, 3, "其它词"),
         Candidate("completion", 0, 3, "星巴克"), Candidate("candidate_order", 0, 3, "星巴克") }
     score(properties, "xbk", "L\t想不开\txbk\t-5.54\t-1.4\nM\t星巴克\txbko\t-3.28\t1.14"
+        .. "\nM\t较长近分\txbkav\t-3.26\t1.14"
         .. "\nM\t无效漏键\txabk\t0\t9\nC\t无效邻键\txhk\t0\t9")
     local out = {}
     yield = function(candidate) out[#out + 1] = candidate end
