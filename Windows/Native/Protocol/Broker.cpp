@@ -84,7 +84,7 @@ Response BrokerConnection::dispatch(const Request& request) {
             response.id.sessionId = sessionId;
             response.handled = true;
             response.snapshot.asciiMode = engine_.snapshot(engineId, false).asciiMode;
-            response.snapshot.correctionAvailable = request.supportsCorrection && engine_.correctionAvailable(engineId);
+            response.snapshot.correctionAvailable = request.supportsCorrection && engine_.correctionAvailable(engineId, true);
             return response;
         }
 

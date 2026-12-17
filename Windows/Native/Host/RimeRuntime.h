@@ -52,7 +52,7 @@ public:
     void finalize(std::uint64_t session, bool convert) override;
     void cancel(std::uint64_t session) override;
     Snapshot snapshot(std::uint64_t session, bool drainCommit = true) override;
-    bool correctionAvailable(std::uint64_t session) override;
+    bool correctionAvailable(std::uint64_t session, bool includeSentenceOnly = false) override;
     void setCorrectionContext(std::uint64_t session, std::optional<std::string_view> text) override;
     std::optional<Snapshot> refreshCandidates(std::uint64_t session) override;
 
@@ -65,6 +65,7 @@ private:
         std::string pendingPool;
         std::future<std::string> correction;
         bool correctionEnabled = false;
+        bool sentenceOnly = false;
         bool singleCharacter = false;
         bool enhanced = false;
         bool hasChineseContext = false;
@@ -129,6 +130,7 @@ private:
     std::uint64_t nextSession_ = 1;
     std::unordered_map<std::uint64_t, Session> sessions_;
     std::unordered_set<std::string> correctionSchemas_;
+    std::unordered_set<std::string> sentenceOnlySchemas_;
     std::unique_ptr<correction::Worker> correctionWorker_;
 };
 } // namespace xmjd::win

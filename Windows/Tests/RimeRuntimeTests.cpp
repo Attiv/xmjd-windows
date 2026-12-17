@@ -345,6 +345,50 @@ void testEnhancedCorrection(RimeRuntime& runtime, const std::filesystem::path& r
     require(xmjd::saveCorrectionPreferences(root, previous), "unable to restore test preferences");
 }
 
+void testPinyinSentenceCorrection(RimeRuntime& runtime, const std::filesystem::path& root) {
+    const auto previous = xmjd::loadCorrectionPreferences(root);
+    auto prefs = xmjd::CorrectionPreferences{};
+    const auto session = runtime.createSession();
+    require(!runtime.correctionAvailable(session) && runtime.correctionAvailable(session, true),
+            "a script translator must expose only the sentence capability");
+    const auto spell = [&](std::string_view input) {
+        Snapshot snapshot;
+        for (const unsigned char key : input) {
+            require(runtime.processKey(session, key, 0), "pinyin fixture key not handled");
+            snapshot = runtime.snapshot(session);
+        }
+        return snapshot;
+    };
+    auto check = [&](std::string_view input, std::string_view first, std::string_view second, std::string_view badge) {
+        runtime.setCorrectionContext(session, "");
+        auto result = spell(input);
+        for (unsigned i = 0; result.correctionPending && i < 120; ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(25));
+            const auto refreshed = runtime.refreshCandidates(session);
+            if (!refreshed) break;
+            if (!refreshed->correctionPending) result = *refreshed;
+        }
+        require(result.rawInput == input && result.commitText.empty() && result.candidates.size() >= 2 &&
+                result.candidates[0].text == first && result.candidates[1].text == second &&
+                result.candidates[1].comment == badge, "wrong native pinyin result: " + describe(result));
+        require(runtime.selectCandidate(session, 1) && runtime.snapshot(session).commitText == second &&
+                runtime.snapshot(session).commitText.empty(), "pinyin selection must commit once");
+    };
+    require(xmjd::saveCorrectionPreferences(root, prefs), "could not enable pinyin sentence correction");
+    check("jintianhenkeng", "今天很坑", "今天很冷", "〔纠错〕");
+    prefs.enhanced = true;
+    require(xmjd::saveCorrectionPreferences(root, prefs), "could not enable pinyin sentence recommendation");
+    runtime.setCorrectionContext(session, "我想喝点");
+    auto shortCode = spell("cha");
+    require(!shortCode.correctionPending && !shortCode.candidates.empty() && shortCode.candidates[0].text == "差" &&
+            !runtime.refreshCandidates(session), "a short pinyin code must not enter Jiandao correction");
+    runtime.cancel(session);
+    (void)runtime.snapshot(session);
+    check("woxianghediancha", "我想喝点差", "我想喝点茶", "〔推荐〕");
+    runtime.destroySession(session);
+    require(xmjd::saveCorrectionPreferences(root, previous), "could not restore pinyin preferences");
+}
+
 void testSingleCharacterCorrection(RimeRuntime& runtime, const std::filesystem::path& root) {
     const auto session = runtime.createSession();
     require(runtime.correctionAvailable(session), "单字纠错缺少模型");
@@ -815,6 +859,8 @@ void testRuntime(const std::filesystem::path& hostDirectory, const std::filesyst
     const auto pinyinCommit = runtime.snapshot(pinyinSession);
     require(pinyinCommit.commitText == "你好", "拼音方案上屏文本异常；" + describe(pinyinCommit));
     runtime.destroySession(pinyinSession);
+    stage = "拼音方案只对真实长句查本方案词典，原短码不变";
+    testPinyinSentenceCorrection(runtime, root);
     std::cout << "RimeRuntimeTests 通过：上屏次数=4，文本=[" << deliveredText
               << "]，拼音切换提交=[" << pinyinCommit.commitText << "]" << std::endl;
 }

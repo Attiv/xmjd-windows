@@ -115,9 +115,11 @@ local function sentence_schemes(config)
     end
     local tags = {}
     local dictionary = config:get_string("translator/dictionary")
-    for _, ns in ipairs(components("translators", "^table_translator@(.+)$")) do
-        if dictionary and config:get_string(ns .. "/dictionary") == dictionary
-            and config:get_bool(ns .. "/enable_sentence") then
+    for _, name in ipairs(components("translators", "^(.+_translator@.+)$")) do
+        local kind, ns = name:match("^(.-)@(.+)$")
+        if (kind == "table_translator" or kind == "script_translator" or kind == "r10n_translator")
+            and dictionary and config:get_string(ns .. "/dictionary") == dictionary
+            and config:get_bool(ns .. "/enable_sentence") ~= false then
             tags[config:get_string(ns .. "/tag") or ns] = true
         end
     end
@@ -188,7 +190,7 @@ local function sentence_target(env, context, segment, head, raw, affix, sentence
     if sentence then
         code, word, prefix = sentence_tail(sentence, body, head.text, env.sentence_delimiters)
     elseif (affix or segment.start > 0) and (head.type == "table" or head.type == "user_table"
-        or head.type == "completion" or head.type == "candidate_order") then
+        or head.type == "completion" or head.type == "candidate_order" or (env.sentence_only and head.type == "phrase")) then
         code, word, prefix = body, head.text, ""
     end
     if not code or not code:match("^[a-z]+$") or #code < 2 or #code > 6
@@ -213,7 +215,7 @@ local function sentence_target(env, context, segment, head, raw, affix, sentence
         if covered ~= segment.start or previous == "" then return end
     end
     previous = previous .. prefix
-    if previous:find("%c") then return end
+    if previous:find("%c") or (env.sentence_only and previous == "") then return end
     previous = previous:sub(utf8.offset(previous, -64) or 1)
     local token = hash(table.concat({ raw, segment.start, previous, head.text }, "\0"))
     local header = "msime2\t" .. context:get_property("xmjd6_msime_epoch") .. "." .. token .. "\t" .. code
@@ -333,6 +335,7 @@ local function trim_history(env)
 end
 
 local function learn_selection(env, context)
+    if env.sentence_only then return end
     local candidate = context:get_selected_candidate()
     if not candidate then return end
     local code = context.input or ""
@@ -434,7 +437,7 @@ local function choose_second(env, context, code, first, visible, sentence)
     if not sentence and first.type ~= "table" and first.type ~= "completion"
         and first.type ~= "user_table" and first.type ~= "candidate_order" then return end
     for text, candidate in pairs(exact) do
-        if recommend and text ~= first_word and enhanced_han_count(text) >= 2 then
+        if recommend and text ~= first_word and enhanced_han_count(text) >= (env.sentence_only and 1 or 2) then
             candidate.kind = "R"
             choices[#choices + 1] = candidate
         end
@@ -551,7 +554,6 @@ end
 
 local function filter(input, env)
     local context = env.engine.context
-    -- The host app installs this filter only into 键道6-family schemas; no ID check here.
     if not context then
         for candidate in input:iter() do yield(candidate) end
         return
@@ -573,7 +575,7 @@ local function filter(input, env)
         end
     end
     local short = #code == 2
-    if not segment or not segment:has_tag("abc")
+    if env.sentence_only or not segment or not segment:has_tag("abc")
         or #code < 1 or #code > 6
         or not string.match(code, "^[a-z]+$") then
         for candidate in input:iter() do yield(candidate) end
@@ -699,7 +701,8 @@ local function init(env)
     local context = env.engine.context
     local config = env.engine.schema and env.engine.schema.config
     env.sentence_affixes = sentence_schemes(config)
-    env.sentence_stream = config and config:get_bool("translator/enable_sentence")
+    env.sentence_only = config and config:get_string("xmjd_win_msime/lookup") ~= nil
+    env.sentence_stream = env.sentence_only or (config and config:get_bool("translator/enable_sentence"))
     env.sentence_delimiters = config and config:get_string("speller/delimiter") or " '"
     if context and context.property_update_notifier then
         env.property_connection = context.property_update_notifier:connect(function(current, name)

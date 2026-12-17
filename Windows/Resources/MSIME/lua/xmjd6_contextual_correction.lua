@@ -97,9 +97,9 @@ local function exact_tables(env)
     return tables
 end
 
-local function is_han_phrase(text)
+local function is_han_phrase(text, allow_single)
     local count = utf8.len(text)
-    if not count or count < 2 then return false end
+    if not count or count < (allow_single and 1 or 2) or (allow_single and count > 16) then return false end
     for _, scalar in utf8.codes(text) do
         if not is_han_codepoint(scalar) then return false end
     end
@@ -371,6 +371,41 @@ local function build_pool(input, segment, env, short, enhanced, sentence)
     -- corrections, after completion/simplification filters and deduplication.
 end
 
+-- For a different Rime scheme only a real multiword sentence can request a
+-- pool. Look up its last spelling in its own read-only dictionary, not the
+-- Jiandao tables. A shorter prefix or another composed sentence is not a hit.
+local function native_sentence_pool(context, env, segment, code, header, word, enhanced)
+    if not env.lookup then return end
+    local rows, seen = {header, "L\t" .. word .. "\t" .. code}, {[word] = true}
+    local function query(variant, kind, limit)
+        local translation = env.lookup:query(variant, segment)
+        if not translation then return end
+        local inspected = 0
+        for candidate in translation:iter() do
+            inspected = inspected + 1
+            if candidate.start == 0 and candidate._end == #variant
+                and (candidate.type == "phrase" or candidate.type == "table")
+                and not seen[candidate.text] and is_han_phrase(candidate.text, true) then
+                seen[candidate.text] = true
+                rows[#rows + 1] = kind .. "\t" .. candidate.text .. "\t" .. variant
+                limit = limit - 1
+            end
+            if inspected >= 32 or limit == 0 or #rows > MAX_POOL then return end
+        end
+    end
+    if enhanced then query(code, "L", 20) end
+    if #code >= 4 then
+        local deadline = os.clock() + MISSING_SECONDS
+        for i = 1, #code do
+            for key in (NEIGHBORS[code:sub(i, i)] or ""):gmatch(".") do
+                if os.clock() >= deadline or #rows > MAX_POOL then break end
+                query(code:sub(1, i - 1) .. key .. code:sub(i + 1), "C", 2)
+            end
+        end
+    end
+    context:set_property("xmjd6_msime_pool", #rows > 2 and table.concat(rows, "\n") or "")
+end
+
 local function sentence_pool(context, segment, env)
     local snapshot = context:get_property("xmjd6_msime_sentence")
     local header, raw, word, previous = snapshot:match("^([^\n]+)\n([^\n]+)\n([^\n]+)\n(.*)$")
@@ -380,22 +415,34 @@ local function sentence_pool(context, segment, env)
         or context:get_option("ascii_mode") then return end
     local epoch, code = header:match("^msime2\t(%d+%.[a-f0-9]+)\t([a-z]+)$")
     if not code or epoch:match("^%d+") ~= context:get_property("xmjd6_msime_epoch")
-        or (#code <= 3 and code:match("^[avuio]")) then return end
+        or (not env.sentence_only and #code <= 3 and code:match("^[avuio]")) then return end
     local enhanced = context:get_property("xmjd6_msime_enhanced") == "1"
         and has_two_han_context(context, previous)
     -- Query the ordinary tables without mutating the live sentence segment.
     local lookup = Segment(0, #code)
     lookup.tags = { abc = true }
+    if env.sentence_only then
+        return native_sentence_pool(context, env, lookup, code, header, word, enhanced)
+    end
     build_pool(code, lookup, env, #code == 2 and not enhanced, enhanced,
         { epoch = epoch, word = word, previous = previous })
 end
 
 local function init(env)
-    env.translator = Component.TableTranslator(env.engine, "translator", "table_translator")
-    -- Two-key and deletion variants accept only exact hits.
-    env.translator.enable_completion = true
-    env.exact_translator = Component.TableTranslator(env.engine, "translator", "table_translator")
-    env.exact_translator.enable_completion = false
+    local config = env.engine.schema and env.engine.schema.config
+    local kind = config and config:get_string("xmjd_win_msime/lookup")
+    env.sentence_only = kind ~= nil
+    if kind then
+        local create = kind == "table_translator" and Component.TableTranslator or Component.ScriptTranslator
+        local ok, lookup = pcall(create, env.engine, "xmjd_win_msime", kind)
+        if ok then env.lookup = lookup end
+    else
+        env.translator = Component.TableTranslator(env.engine, "translator", "table_translator")
+        -- Two-key and deletion variants accept only exact hits.
+        env.translator.enable_completion = true
+        env.exact_translator = Component.TableTranslator(env.engine, "translator", "table_translator")
+        env.exact_translator.enable_completion = false
+    end
     local context = env.engine.context
     env.short_request_connection = context.property_update_notifier:connect(function(current, name)
         if name ~= "xmjd6_msime_short_request" and name ~= "xmjd6_msime_request_missing" then return end
@@ -408,6 +455,8 @@ local function init(env)
         -- first row, with or without a configured affix.
         if current:get_property(name):match("^msime2\t%d+%.") then
             if segment and name == "xmjd6_msime_request_missing" then sentence_pool(current, segment, env) end
+        elseif env.sentence_only then
+            return
         elseif name == "xmjd6_msime_short_request" and #input == 2 then
             build_pool(input, segment, env, true, false)
         elseif name == "xmjd6_msime_request_missing" and #input >= 2 and #input <= 6 then
@@ -417,6 +466,7 @@ local function init(env)
 end
 
 local function translate(input, segment, env)
+    if env.sentence_only then return end
     build_pool(input, segment, env, false)
 end
 

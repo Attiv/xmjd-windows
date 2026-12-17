@@ -105,7 +105,7 @@ public:
     virtual void cancel(std::uint64_t session) = 0;
     // 默认一次性取出 commit；drainCommit=false 返回空 commitText，保留待提交内容。
     virtual Snapshot snapshot(std::uint64_t session, bool drainCommit = true) = 0;
-    virtual bool correctionAvailable(std::uint64_t) { return false; }
+    virtual bool correctionAvailable(std::uint64_t, bool = false) { return false; }
     virtual void setCorrectionContext(std::uint64_t, std::optional<std::string_view>) {}
     virtual std::optional<Snapshot> refreshCandidates(std::uint64_t) { return std::nullopt; }
 };

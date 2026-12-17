@@ -56,15 +56,19 @@ std::string capture(const std::string& s, const std::regex& pattern) {
     return std::regex_search(s, m, pattern) ? m[1].str() : std::string{};
 }
 
-bool jiandao(const std::string& s, const std::string& id, const fs::path& shared, const fs::path& user) {
-    if (id == "xmjd6") return true;
+std::string_view translatorBlock(const std::string& s) {
     const auto begin = s.find("\ntranslator:\n");
-    if (begin == s.npos) return false;
+    if (begin == s.npos) return {};
     const auto end = s.find("\n", begin + 13);
     auto cursor = end;
     while (cursor != s.npos && cursor + 1 < s.size() && s[cursor + 1] == ' ')
         cursor = s.find('\n', cursor + 1);
-    const auto block = s.substr(begin, cursor == s.npos ? s.npos : cursor - begin);
+    return std::string_view(s).substr(begin, cursor == s.npos ? s.npos : cursor - begin);
+}
+
+bool jiandao(const std::string& s, const std::string& id, const fs::path& shared, const fs::path& user) {
+    if (id == "xmjd6") return true;
+    const std::string block(translatorBlock(s));
     static const std::regex dictionary(R"(\n  dictionary: ["']?([a-zA-Z0-9_.-]+))");
     const auto dict = capture(block, dictionary);
     if (!schemaId(dict) || s.find("勿选") != s.npos) return false;
@@ -101,6 +105,49 @@ bool hook(std::string& text, std::string_view section, std::string_view anchor,
     if (insert == text.npos) return false;
     text.insert(insert, line);
     return true;
+}
+
+// A scheme without Jiandao's code rules may still emit real multiword
+// sentences. Give it a private, read-only lookup in its OWN dictionary.
+// Never fabricate a keyboard layout or make a second user-dictionary writer.
+bool sentenceHooks(std::string& source) {
+    const std::string block(translatorBlock(source));
+    static const std::regex dictionary(R"(\n  dictionary: ["']?([a-zA-Z0-9_.-]+)["']?(?:\n|$))");
+    static const std::regex prism(R"(\n  prism: ["']?([a-zA-Z0-9_.-]+)["']?(?:\n|$))");
+    const auto dict = capture(block, dictionary);
+    const auto index = capture(block, prism);
+    if (!schemaId(dict) || (block.find("\n  prism:") != block.npos && !schemaId(index))) return false;
+    // Check the actual engine list; a reverse-lookup translator is not a
+    // replacement for a primary table or script translator.
+    const auto line = source.find("\n  translators:\n");
+    if (line == source.npos) return false;
+    std::string kind;
+    auto next = source.find('\n', line + 1);
+    while (next != source.npos && source.compare(next + 1, 6, "    - ") == 0) {
+        const auto end = source.find('\n', next + 1);
+        const auto item = source.substr(next + 7, end == source.npos ? source.npos : end - next - 7);
+        for (const std::string name : {"table_translator", "script_translator", "r10n_translator"}) {
+            if (item == name || item == "\"" + name + "\"") kind = name;
+        }
+        if (!kind.empty()) break;
+        next = end;
+    }
+    if (kind.empty() || !hook(source, "translators", kind, "lua_translator", "xmjd6_contextual_correction"))
+        return false;
+    if (source.find("\n  filters:\n") == source.npos) {
+        const auto engine = source.find("\nengine:\n");
+        if (engine == source.npos || source.find("\n  filters:") != source.npos) return false;
+        source.insert(engine + 9, "  filters:\n");
+    }
+    if (!hook(source, "filters", "uniquifier", "lua_filter", "xmjd6_contextual_ranker") &&
+        !hook(source, "filters", "", "lua_filter", "xmjd6_contextual_ranker")) return false;
+    if (kind == "r10n_translator") kind = "script_translator";
+    const auto lookup = "\nxmjd_win_msime:\n  lookup: " + kind + "\n  dictionary: \"" + dict + "\"\n" +
+        (index.empty() ? std::string{} : "  prism: \"" + index + "\"\n") +
+        "  enable_user_dict: false\n  enable_completion: false\n  enable_sentence: false\n"
+        "  enable_encoder: false\n  encode_commit_history: false\n  enable_correction: false\n";
+    if (source.find("\nxmjd_win_msime:") == source.npos) source += lookup;
+    return source.find(lookup) != source.npos;
 }
 
 std::vector<std::string_view> split(std::string_view text, char delimiter) {
@@ -189,7 +236,8 @@ std::string trailingContext(std::string_view text) {
 }
 
 std::unordered_set<std::string> installHooks(const fs::path& compiled, const fs::path& shared,
-    const fs::path& user, const fs::path& resources) {
+    const fs::path& user, const fs::path& resources, std::unordered_set<std::string>& sentenceOnly) {
+    sentenceOnly.clear();
     const auto generated = user / "lua" / "xmjd_win_msime";
     std::error_code error;
     fs::create_directories(generated, error);
@@ -209,11 +257,15 @@ std::unordered_set<std::string> installHooks(const fs::path& compiled, const fs:
         if (!schemaId(id)) continue;
         auto source = read(it->path(), 512 * 1024);
         source.erase(std::remove(source.begin(), source.end(), '\r'), source.end());
-        if (!jiandao(source, id, shared, user) ||
-            !hook(source, "processors", "", "lua_processor", "xmjd6_contextual_guard") ||
-            !hook(source, "translators", "table_translator", "lua_translator", "xmjd6_contextual_correction") ||
-            !hook(source, "filters", "uniquifier", "lua_filter", "xmjd6_contextual_ranker")) continue;
-        if (update(it->path(), source)) enabled.emplace(id);
+        if (!hook(source, "processors", "", "lua_processor", "xmjd6_contextual_guard")) continue;
+        const bool full = jiandao(source, id, shared, user) &&
+            hook(source, "translators", "table_translator", "lua_translator", "xmjd6_contextual_correction") &&
+            hook(source, "filters", "uniquifier", "lua_filter", "xmjd6_contextual_ranker");
+        if (!full && !sentenceHooks(source)) continue;
+        if (update(it->path(), source)) {
+            enabled.emplace(id);
+            if (!full) sentenceOnly.emplace(id);
+        }
     }
     return enabled;
 }
@@ -259,7 +311,8 @@ struct Worker::Impl {
         if (lines.size() < 2 || lines.size() > 97) return {};
         const auto head = split(lines.front(), '\t');
         if (head.size() != 3 || head[0] != "msime2" || !validCode(head[2])) return {};
-        if (head[2].size() == 3 && (!enhancedCode(head[2]) || !hasChineseContext(context))) return {};
+        if (head[2].size() == 3 && ((!enhancedCode(head[2]) && head[1].find('.') == head[1].npos) ||
+            !hasChineseContext(context))) return {};
         if (!scorer) {
             std::ifstream file(resources / "vocab.tsv", std::ios::binary);
             unsigned cp = 0, idx = 0;

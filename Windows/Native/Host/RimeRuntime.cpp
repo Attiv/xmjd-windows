@@ -336,6 +336,7 @@ RimeRuntime::~RimeRuntime() {
 void RimeRuntime::stopRime() noexcept {
     ready_ = false;
     correctionSchemas_.clear();
+    sentenceOnlySchemas_.clear();
     if (api_) {
         for (auto& entry : sessions_) {
             if (entry.second.id) api_->destroy_session(entry.second.id);
@@ -1048,32 +1049,38 @@ void RimeRuntime::prepareCorrection() noexcept {
         if (!RIME_API_AVAILABLE(api_, set_property) || !RIME_API_AVAILABLE(api_, get_property) ||
             !hasFile(resources / L"model.ort") || !hasFile(resources / L"vocab.tsv") ||
             !hasFile(resources / L"onnxruntime.dll")) return;
-        correctionSchemas_ = correction::installHooks(compiledDirectory_, sharedDirectory_, userDirectory_, resources);
+        correctionSchemas_ = correction::installHooks(compiledDirectory_, sharedDirectory_, userDirectory_, resources, sentenceOnlySchemas_);
         if (!correctionSchemas_.empty() && !correctionWorker_)
             correctionWorker_ = std::make_unique<correction::Worker>(resources);
     } catch (...) {
         correctionSchemas_.clear();
+        sentenceOnlySchemas_.clear();
         OutputDebugStringW(L"XMJD MSIME hooks unavailable; continued ordinary Rime input.\n");
     }
 }
 
-bool RimeRuntime::correctionAvailable(std::uint64_t session) {
+bool RimeRuntime::correctionAvailable(std::uint64_t session, bool includeSentenceOnly) {
     auto* state = findSession(session);
     if (!state || !correctionWorker_ || correctionSchemas_.empty()) return false;
     RimeStatus status{};
     RIME_STRUCT_INIT(RimeStatus, status);
     const std::unique_ptr<RimeStatus, decltype(api_->free_status)> cleanup(&status, api_->free_status);
-    return api_->get_status(state->id, &status) && status.schema_id && correctionSchemas_.count(status.schema_id) != 0;
+    return api_->get_status(state->id, &status) && status.schema_id && correctionSchemas_.count(status.schema_id) != 0 &&
+           (includeSentenceOnly || !sentenceOnlySchemas_.count(status.schema_id));
 }
 
 void RimeRuntime::setCorrectionContext(std::uint64_t session, std::optional<std::string_view> text) {
     auto* state = findSession(session);
     if (!state || (!text && !state->correctionEnabled)) return;
     const char* raw = api_->get_input(state->id);
-    if ((raw && *raw) || api_->get_option(state->id, "ascii_mode") || !correctionAvailable(session)) return;
+    if ((raw && *raw) || api_->get_option(state->id, "ascii_mode") || !correctionAvailable(session, true)) return;
     try {
         const auto p = text ? loadCorrectionPreferences(rootDirectory_) : CorrectionPreferences{false};
-        state->precedingText = p.enabled && text ? correction::trailingContext(*text) : std::string{};
+        state->sentenceOnly = !correctionAvailable(session);
+        // Other schemes can supply their own live prefix. Never pass the
+        // surrounding document to their Lua or use it to score short codes.
+        state->precedingText = p.enabled && text && !state->sentenceOnly
+            ? correction::trailingContext(*text) : std::string{};
         cancelDelayedCorrection(*state);
         state->pendingPool.clear();
         state->correction = {};
@@ -1156,14 +1163,14 @@ std::optional<RimeRuntime::CorrectionTarget> RimeRuntime::correctionTarget(
         target.context = correction::trailingContext(state.precedingText + std::string(fields));
         target.sentence = true;
     } else {
-        if (!correction::validCode(raw)) return std::nullopt;
+        if (state.sentenceOnly || !correction::validCode(raw)) return std::nullopt;
         target.header = base + "\t" + raw;
         target.code = raw;
         target.context = state.precedingText;
     }
     if (target.context.empty()) return std::nullopt;
     const bool chinese = target.sentence ? correction::hasChineseContext(target.context) : state.hasChineseContext;
-    target.enhanced = state.enhanced && chinese && correction::enhancedCode(target.code);
+    target.enhanced = state.enhanced && chinese && (state.sentenceOnly || correction::enhancedCode(target.code));
     const bool single = target.code.size() == 2 && state.singleCharacter &&
         (!target.sentence || (chinese && correction::enhancedCode(target.code)));
     if (!target.enhanced && !single && target.code.size() < 4) return std::nullopt;
