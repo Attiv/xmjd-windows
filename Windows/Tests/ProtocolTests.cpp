@@ -102,6 +102,11 @@ public:
         return result;
     }
 
+    void setCorrectionContext(std::uint64_t, std::optional<std::string_view> text) override {
+        contextPermitted = text.has_value();
+    }
+
+    bool contextPermitted = false;
     bool available = true;
     bool throwOnReady = false;
     bool throwOnCreate = false;
@@ -262,6 +267,13 @@ int testCorrectionCodec() {
     CHECK(decoded && decoded->precedingText == key.precedingText);
     key.precedingText = std::string{};
     CHECK(decodeRequest(encodeRequest(key))->precedingText.has_value());
+    FakeEngine engine;
+    BrokerConnection broker(engine);
+    CHECK(broker.dispatch(create).status == Status::Ok);
+    CHECK(broker.dispatch(*decodeRequest(encodeRequest(key))).status == Status::Ok && engine.contextPermitted);
+    key.precedingText.reset();
+    ++key.id.sequence;
+    CHECK(broker.dispatch(*decodeRequest(encodeRequest(key))).status == Status::Ok && !engine.contextPermitted);
     key.precedingText = std::string(kMaxCorrectionContextBytes + 1, 'x');
     CHECK(encodeRequest(key).empty());
     key.precedingText = std::string("x\0y", 3);

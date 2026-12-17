@@ -961,7 +961,7 @@ bool RimeRuntime::selectCandidate(std::uint64_t session, std::uint32_t pageIndex
     auto* state = findSession(session);
     if (!ready_ || !state || pageIndex >= kMaxCandidates || !api_->find_session(state->id)) return false;
     const bool selected = api_->select_candidate_on_current_page(state->id, pageIndex) != 0;
-    if (selected && state->enhanced) cancelShortCorrection(*state);
+    if (selected) cancelDelayedCorrection(*state);
     return selected;
 }
 
@@ -975,7 +975,7 @@ void RimeRuntime::finalize(std::uint64_t session, bool convert) {
     }
     if (state->pendingRawCommit.empty()) state->pendingRawCommit = raw;
     api_->clear_composition(state->id);
-    if (state->enhanced) cancelShortCorrection(*state);
+    cancelDelayedCorrection(*state);
 }
 
 void RimeRuntime::cancel(std::uint64_t session) {
@@ -983,7 +983,7 @@ void RimeRuntime::cancel(std::uint64_t session) {
     if (!ready_ || !state || !api_->find_session(state->id)) return;
     state->pendingRawCommit.clear();
     api_->clear_composition(state->id);
-    if (state->enhanced) cancelShortCorrection(*state);
+    cancelDelayedCorrection(*state);
     (void)takeCommit(api_, state->id);
 }
 
@@ -1066,20 +1066,24 @@ bool RimeRuntime::correctionAvailable(std::uint64_t session) {
     return api_->get_status(state->id, &status) && status.schema_id && correctionSchemas_.count(status.schema_id) != 0;
 }
 
-void RimeRuntime::setCorrectionContext(std::uint64_t session, std::string_view text) {
+void RimeRuntime::setCorrectionContext(std::uint64_t session, std::optional<std::string_view> text) {
     auto* state = findSession(session);
-    if (!state || !correctionAvailable(session)) return;
+    if (!state || (!text && !state->correctionEnabled)) return;
     const char* raw = api_->get_input(state->id);
-    if ((raw && *raw) || api_->get_option(state->id, "ascii_mode")) return;
+    if ((raw && *raw) || api_->get_option(state->id, "ascii_mode") || !correctionAvailable(session)) return;
     try {
-        const auto p = loadCorrectionPreferences(rootDirectory_);
-        state->precedingText = p.enabled ? correction::trailingContext(text) : std::string{};
-        cancelShortCorrection(*state);
+        const auto p = text ? loadCorrectionPreferences(rootDirectory_) : CorrectionPreferences{false};
+        state->precedingText = p.enabled && text ? correction::trailingContext(*text) : std::string{};
+        cancelDelayedCorrection(*state);
         state->pendingPool.clear();
         state->correction = {};
+        state->correctionEnabled = p.enabled;
         state->singleCharacter = p.enabled && p.singleCharacter;
         state->enhanced = p.enabled && p.enhanced;
         state->hasChineseContext = state->enhanced && correction::hasChineseContext(state->precedingText);
+        // A sentence can supply its own context even in an empty editor.
+        api_->set_property(state->id, "xmjd6_msime_sentence_enabled", p.enabled ? "1" : "0");
+        api_->set_property(state->id, "xmjd6_msime_sentence", "");
         api_->set_property(state->id, "xmjd6_msime_enhanced", state->enhanced ? "1" : "0");
         api_->set_property(state->id, "xmjd6_msime_epoch", std::to_string(++state->correctionEpoch).c_str());
         api_->set_property(state->id, "xmjd6_msime_scores", "");
@@ -1091,7 +1095,9 @@ void RimeRuntime::setCorrectionContext(std::uint64_t session, std::string_view t
         const auto prefix = "\x01" + state->precedingText;
         api_->set_property(state->id, "xmjd6_before_cursor", prefix.c_str());
     } catch (...) {
-        cancelShortCorrection(*state);
+        cancelDelayedCorrection(*state);
+        state->correctionEnabled = false;
+        api_->set_property(state->id, "xmjd6_msime_sentence_enabled", "0");
         state->precedingText.clear();
         state->pendingPool.clear();
         state->correction = {};
@@ -1105,70 +1111,123 @@ constexpr ULONGLONG kEnhancedShortCodePauseMs = 150;
 constexpr ULONGLONG kEnhancedLongCodePauseMs = 35;
 }
 
-bool RimeRuntime::correctionEligible(const Session& state, const Snapshot& snapshot) const noexcept {
-    return correctionWorker_ && snapshot.correctionAvailable && !state.precedingText.empty() && !snapshot.asciiMode &&
-           snapshot.page == 0 && snapshot.highlightedIndex == 0 &&
-           correction::validCode(snapshot.rawInput) && !snapshot.candidates.empty() &&
-           (snapshot.rawInput.size() >= 4 ||
-               (snapshot.rawInput.size() == 2 && state.singleCharacter) ||
-               (state.enhanced && state.hasChineseContext && correction::enhancedCode(snapshot.rawInput)));
+std::optional<RimeRuntime::CorrectionTarget> RimeRuntime::correctionTarget(
+    const Session& state, const Snapshot& snapshot) const {
+    const auto& raw = snapshot.rawInput;
+    if (!correctionWorker_ || !snapshot.correctionAvailable || !state.correctionEnabled || snapshot.asciiMode ||
+        snapshot.page != 0 || snapshot.highlightedIndex != 0 || snapshot.candidates.empty() ||
+        raw.size() < 2 || raw.size() > 4096) return std::nullopt;
+
+    CorrectionTarget target;
+    const auto base = "msime2\t" + std::to_string(state.correctionEpoch);
+    char text[8192]{};
+    if (api_->get_property(state.id, "xmjd6_msime_sentence", text, sizeof(text)) && text[0]) {
+        // Only the ranker sees Rime's true word boundaries. Validate its
+        // four-line snapshot against the current composition and first row.
+        if (!RIME_API_AVAILABLE(api_, get_caret_pos) || api_->get_caret_pos(state.id) != raw.size() ||
+            !api_->get_option(state.id, "sentence_mode_enabled")) return std::nullopt;
+        std::string_view fields(text);
+        const auto take = [&]() -> std::string_view {
+            const auto pos = fields.find('\n');
+            if (pos == fields.npos) return {};
+            const auto item = fields.substr(0, pos);
+            fields.remove_prefix(pos + 1);
+            return item;
+        };
+        const auto header = take();
+        const auto spelling = take();
+        const auto word = take();
+        const auto& first = snapshot.candidates.front().text;
+        constexpr std::size_t tokenLength = 16;
+        const auto separator = base.size() + 1 + tokenLength;
+        if (spelling != raw || word.empty() || word.size() > 64 || word.size() > first.size() ||
+            first.compare(first.size() - word.size(), word.size(), word) != 0 ||
+            header.size() <= separator || header.substr(0, base.size() + 1) != base + "." ||
+            header[separator] != '\t' ||
+            header.substr(base.size() + 1, tokenLength).find_first_not_of("0123456789abcdef") != header.npos ||
+            fields.size() > kMaxCorrectionContextBytes || correction::trailingContext(fields) != fields)
+            return std::nullopt;
+        const auto code = header.substr(separator + 1);
+        if (!correction::validCode(code) || code.size() >= raw.size() ||
+            raw.compare(raw.size() - code.size(), code.size(), code) != 0 ||
+            (raw.size() != 1 + code.size() && raw[raw.size() - code.size() - 1] != '\''))
+            return std::nullopt;
+        target.header = header;
+        target.code = code;
+        target.context = correction::trailingContext(state.precedingText + std::string(fields));
+        target.sentence = true;
+    } else {
+        if (!correction::validCode(raw)) return std::nullopt;
+        target.header = base + "\t" + raw;
+        target.code = raw;
+        target.context = state.precedingText;
+    }
+    if (target.context.empty()) return std::nullopt;
+    const bool chinese = target.sentence ? correction::hasChineseContext(target.context) : state.hasChineseContext;
+    target.enhanced = state.enhanced && chinese && correction::enhancedCode(target.code);
+    const bool single = target.code.size() == 2 && state.singleCharacter &&
+        (!target.sentence || (chinese && correction::enhancedCode(target.code)));
+    if (!target.enhanced && !single && target.code.size() < 4) return std::nullopt;
+    return target;
 }
 
-void RimeRuntime::cancelShortCorrection(Session& state) noexcept {
-    if (state.shortCode.empty()) return;
-    state.shortCode.clear();
-    state.shortReadyAt = 0;
+void RimeRuntime::cancelDelayedCorrection(Session& state) noexcept {
+    if (state.delayedHeader.empty()) return;
+    state.delayedHeader.clear();
+    state.delayedReadyAt = 0;
     state.pendingPool.clear();
     state.correction = {};
     api_->set_property(state.id, "xmjd6_msime_short_request", "");
     api_->set_property(state.id, "xmjd6_msime_request_missing", "");
 }
 
-bool RimeRuntime::submitCorrectionPool(Session& state, std::string_view rawInput) {
+bool RimeRuntime::submitCorrectionPool(Session& state, const CorrectionTarget& target) {
     char text[16'384]{};
     if (!api_->get_property(state.id, "xmjd6_msime_pool", text, sizeof(text))) return false;
     const std::string_view pool(text);
-    const auto header = "msime2\t" + std::to_string(state.correctionEpoch) + "\t" + std::string(rawInput) + "\n";
+    const auto header = target.header + "\n";
     if (pool.substr(0, header.size()) != header) return false;
     if (state.pendingPool != pool) {
         state.pendingPool.assign(pool);
-        state.correction = correctionWorker_->submit(state.precedingText, state.pendingPool);
+        state.correction = correctionWorker_->submit(target.context, state.pendingPool);
     }
     return state.correction.valid();
 }
 
 void RimeRuntime::queueCorrection(Session& state, Snapshot& snapshot) noexcept {
     try {
-        if (!correctionEligible(state, snapshot)) {
-            cancelShortCorrection(state);
+        const auto target = correctionTarget(state, snapshot);
+        if (!target) {
+            cancelDelayedCorrection(state);
             state.correction = {};
             state.pendingPool.clear();
             return;
         }
-        const auto length = snapshot.rawInput.size();
-        const bool enhanced = state.enhanced && state.hasChineseContext && correction::enhancedCode(snapshot.rawInput);
-        if (length == 2 || enhanced) {
-            if (state.shortCode != snapshot.rawInput) {
-                cancelShortCorrection(state);
+        const auto length = target->code.size();
+        // A sentence needs a second pass even with ordinary correction only:
+        // its first row did not exist when the translator was first queried.
+        if (length == 2 || target->enhanced || target->sentence) {
+            if (state.delayedHeader != target->header) {
+                cancelDelayedCorrection(state);
                 state.pendingPool.clear();
                 state.correction = {};
-                state.shortCode = snapshot.rawInput;
+                state.delayedHeader = target->header;
                 const auto delay = length <= 3
-                    ? (enhanced ? kEnhancedShortCodePauseMs : kShortCorrectionPauseMs)
+                    ? (target->enhanced ? kEnhancedShortCodePauseMs : kShortCorrectionPauseMs)
                     : kEnhancedLongCodePauseMs;
-                state.shortReadyAt = GetTickCount64() + delay;
+                state.delayedReadyAt = GetTickCount64() + delay;
             }
-            if (state.shortReadyAt) {
+            if (state.delayedReadyAt) {
                 // Hidden expansion belongs to the timer; ordinary key processing stays responsive.
                 snapshot.correctionPending = true;
                 return;
             }
         } else {
-            cancelShortCorrection(state);
+            cancelDelayedCorrection(state);
         }
-        snapshot.correctionPending = submitCorrectionPool(state, snapshot.rawInput);
+        snapshot.correctionPending = submitCorrectionPool(state, *target);
     } catch (...) {
-        cancelShortCorrection(state);
+        cancelDelayedCorrection(state);
         state.correction = {};
         state.pendingPool.clear();
     }
@@ -1178,31 +1237,30 @@ std::optional<Snapshot> RimeRuntime::refreshCandidates(std::uint64_t session) {
     auto* state = findSession(session);
     if (!state || !ready_ || !api_->find_session(state->id)) return std::nullopt;
     try {
-        if (state->shortReadyAt) {
-            if (GetTickCount64() < state->shortReadyAt) {
+        if (state->delayedReadyAt) {
+            if (GetTickCount64() < state->delayedReadyAt) {
                 Snapshot waiting;
                 waiting.correctionPending = true;
                 return waiting;
             }
-            const auto current = snapshot(session, false);
-            if (!correctionEligible(*state, current) || current.rawInput != state->shortCode) {
-                cancelShortCorrection(*state);
+            const auto target = correctionTarget(*state, snapshot(session, false));
+            if (!target || target->header != state->delayedHeader) {
+                cancelDelayedCorrection(*state);
                 return std::nullopt;
             }
-            state->shortReadyAt = 0;
+            state->delayedReadyAt = 0;
             api_->set_property(state->id, "xmjd6_msime_pool", "");
-            const auto gate = std::to_string(state->correctionEpoch) + "\t" + state->shortCode;
             // A retyped spelling may share the epoch. Invalidate its old response
             // before granting either hidden lookup lease.
             api_->set_property(state->id, "xmjd6_msime_scores", "");
-            if (state->shortCode.size() == 2 && state->singleCharacter) {
+            if (target->code.size() == 2 && state->singleCharacter) {
+                const auto gate = target->header.substr(std::string_view("msime2\t").size());
                 api_->set_property(state->id, "xmjd6_msime_short_request", gate.c_str());
             }
-            if (state->enhanced && state->hasChineseContext && correction::enhancedCode(state->shortCode)) {
-                const auto request = "msime2\t" + gate;
-                api_->set_property(state->id, "xmjd6_msime_request_missing", request.c_str());
+            if (target->enhanced || target->sentence) {
+                api_->set_property(state->id, "xmjd6_msime_request_missing", target->header.c_str());
             }
-            if (!submitCorrectionPool(*state, state->shortCode)) return std::nullopt;
+            if (!submitCorrectionPool(*state, *target)) return std::nullopt;
         }
         if (!state->correction.valid()) return std::nullopt;
         if (state->correction.wait_for(std::chrono::milliseconds(0)) != std::future_status::ready) {
@@ -1212,11 +1270,9 @@ std::optional<Snapshot> RimeRuntime::refreshCandidates(std::uint64_t session) {
         }
         const auto scores = state->correction.get();
         if (scores.empty()) return std::nullopt;
-        const auto current = snapshot(session, false);
+        const auto target = correctionTarget(*state, snapshot(session, false));
         char text[16'384]{};
-        const auto header = "msime2\t" + std::to_string(state->correctionEpoch) + "\t" + current.rawInput + "\n";
-        if (!correctionEligible(*state, current) ||
-            state->pendingPool.compare(0, header.size(), header) != 0 ||
+        if (!target || state->pendingPool.compare(0, target->header.size() + 1, target->header + "\n") != 0 ||
             !api_->get_property(state->id, "xmjd6_msime_pool", text, sizeof(text)) || state->pendingPool != text)
             return std::nullopt;
         api_->set_property(state->id, "xmjd6_msime_scores", scores.c_str());
@@ -1241,7 +1297,7 @@ Snapshot RimeRuntime::snapshot(std::uint64_t session, bool drainCommit) {
         try {
             state->precedingText = correction::trailingContext(state->precedingText + result.commitText);
             state->hasChineseContext = state->enhanced && correction::hasChineseContext(state->precedingText);
-            cancelShortCorrection(*state);
+            cancelDelayedCorrection(*state);
             state->pendingPool.clear();
             state->correction = {};
             api_->set_property(state->id, "xmjd6_msime_epoch", std::to_string(++state->correctionEpoch).c_str());

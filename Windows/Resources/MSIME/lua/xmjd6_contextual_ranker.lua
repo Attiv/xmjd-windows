@@ -52,8 +52,8 @@ local function is_word_codepoint(code)
         or (code >= 97 and code <= 122)
 end
 
-local function recent_context(context)
-    if context:get_property("xmjd6_context_features_enabled") == "0" then
+local function recent_context(context, prefix)
+    if not prefix and context:get_property("xmjd6_context_features_enabled") == "0" then
         return {}
     end
     local text
@@ -61,7 +61,7 @@ local function recent_context(context)
         return context:get_property("xmjd6_before_cursor")
     end)
     if ok and type(supplied) == "string" and string.byte(supplied, 1) == 1 then
-        text = string.sub(supplied, 2)
+        text = string.sub(supplied, 2) .. (prefix or "")
     else
         local history = context and context.commit_history
         if not history then return {} end
@@ -95,6 +95,62 @@ local function hash(value)
         right = (right * 65599 + byte) % 2147483629
     end
     return string.format("%08x%08x", left, right)
+end
+
+-- Host opt-in. The scheme's leading marker is a phony affix. Rime can
+-- return a table hit or a Sentence spanning multiple words. Split only at
+-- an actual word boundary, never by guessing text/code lengths.
+local function sentence_target(context, segment, head, raw, affix)
+    if not head or not context:get_option("sentence_mode_enabled") or context:get_option("ascii_mode")
+        or context.caret_pos ~= #raw or segment._end ~= #raw or segment.start < 1
+        or head.start ~= segment.start or head._end ~= segment._end
+        or #raw > 4096 or not affix or raw:sub(1, 1) ~= affix then return end
+    local body = raw:sub(2)
+    -- Windows bundles an a-prefix scheme; imported schemes may use an apostrophe.
+    -- Embedded apostrophes are word boundaries, not an extra leading marker.
+    if not body:match("^[a-z;][a-z;']*$") or body:find("''", 1, true) then return end
+    local code = body:match("'([a-z]+)$") or body:match("^([a-z]+)$")
+    if not code or #code < 2 or #code > 6 or #raw - #code < segment.start then return end
+    local word, prefix = head.text, ""
+    if #raw - #code > segment.start then
+        local sentence = head:get_genuine():to_sentence()
+        if not sentence then return end
+        local lengths, entries = sentence.word_lengths, sentence.entrys
+        if #lengths ~= #entries then return end
+        local consumed = 0
+        word = ""
+        for i = #entries, 1, -1 do
+            consumed = consumed + lengths[i]
+            word = entries[i].text .. word
+            if consumed >= #code then break end
+        end
+        if consumed ~= #code or word == "" or #word >= #head.text or head.text:sub(-#word) ~= word then return end
+        prefix = head.text:sub(1, #head.text - #word)
+    elseif head.type ~= "table" and head.type ~= "user_table" and head.type ~= "completion"
+        and head.type ~= "sentence" and head.type ~= "candidate_order" then return end
+    if word == "" or word:find("[%c]") or utf8.len(word) > 16 then return end
+
+    -- Previously selected segments provide context, but Rime itself commits
+    -- them. Only the prefix INSIDE the current segment belongs in the new row.
+    local previous = ""
+    if segment.start > 1 then
+        for _, prior in ipairs(context.composition:toSegmentation():get_segments()) do
+            if prior.start >= segment.start then break end
+            if not prior:has_tag("phony") then
+                if prior.status ~= "kSelected" and prior.status ~= "kConfirmed" then return end
+                local selected = prior:get_selected_candidate()
+                if not selected or selected._end ~= prior._end then return end
+                previous = previous .. selected.text
+            end
+        end
+    end
+    previous = previous .. prefix
+    if previous:find("[%c]") then return end
+    previous = previous:sub(utf8.offset(previous, -64) or 1)
+    local token = hash(table.concat({ raw, segment.start, previous, head.text }, "\0"))
+    local header = "msime2\t" .. context:get_property("xmjd6_msime_epoch") .. "." .. token .. "\t" .. code
+    return { code = code, header = header, word = word, prefix = prefix, previous = previous,
+        snapshot = table.concat({ header, raw, word, previous }, "\n") }
 end
 
 local function preference_key(code, suffix, candidate)
@@ -215,7 +271,7 @@ local function learn_selection(env, context)
     if #code < 1 or #code > 6 or not string.match(code, "^[a-z]+$") then return end
 
     local segment = context.composition and context.composition:back()
-    if not segment or not segment:has_tag("abc") then return end
+    if not segment or not segment:has_tag("abc") or segment:has_tag("sentence_mode") then return end
     local contexts = recent_context(context)
     if #contexts == 0 then return end
 
@@ -241,6 +297,17 @@ local function learn_selection(env, context)
     end
 end
 
+local function has_two_han_context(context, previous)
+    local text = context:get_property("xmjd6_before_cursor"):sub(2) .. previous
+    local count = 0
+    for _, c in utf8.codes(text:sub(utf8.offset(text, -64) or 1)) do
+        if (c >= 0x3400 and c <= 0x9fff) or (c >= 0xf900 and c <= 0xfaff)
+            or (c >= 0x20000 and c <= 0x323af) then count = count + 1 end
+        if count >= 2 then return true end
+    end
+    return false
+end
+
 local function enhanced_han_count(text)
     local count = 0
     if not utf8.len(text) then return 0 end
@@ -252,19 +319,21 @@ local function enhanced_han_count(text)
     return count
 end
 
-local function enhanced_filter(input, env, context, segment, code)
+-- Share the existing confidence thresholds, prefix validation and legacy
+-- three-key priority between plain enhanced candidates and sentence tails.
+local function choose_second(env, context, code, first, visible, sentence)
     local rows = context:get_property("xmjd6_msime_scores")
     local header, body = rows:match("^([^\n]+)\n(.*)$")
     if header ~= context:get_property("xmjd6_msime_request_missing") or not body
         or context:get_option("jffh") or context:get_option("mars")
         or context:get_option("tofu") or context:get_option("embeded_cands") then
-        for candidate in input:iter() do yield(candidate) end
         return
     end
+    local recommend = not sentence or sentence.enhanced
     local exact, choices = {}, {}
     local short = #code <= 3
     local single_typos = #code == 2 and context:get_property("xmjd6_msime_short_request")
-        == context:get_property("xmjd6_msime_epoch") .. "\t" .. code
+        == header:sub(#"msime2\t" + 1)
     local function valid_missing(variant)
         if #variant <= #code or #variant > 6 then return false end
         if variant:sub(1, #code) == code then return true end
@@ -283,39 +352,31 @@ local function enhanced_filter(input, env, context, segment, code)
             if kind == "L" and variant == code then
                 exact[text] = entry
             elseif (kind == "C" and (not short or single_typos)) or
-                (kind == "M" and valid_missing(variant)) then
+                (recommend and kind == "M" and valid_missing(variant)) then
                 choices[#choices + 1] = entry
             end
         end
     end
 
-    local ordered, visible = {}, {}
-    for candidate in input:iter() do
-        ordered[#ordered + 1] = candidate
-        visible[candidate.text] = true
-    end
-    local first = ordered[1]
+    local first_word = sentence and sentence.word or (first and first.text)
     local page_size = (env.engine.schema and env.engine.schema.page_size) or 5
-    local baseline = first and exact[first.text]
-    local model_safe = baseline and page_size >= 2 and (first.type == "table" or first.type == "completion"
-        or first.type == "user_table" or first.type == "candidate_order")
-    if not model_safe then
-        for _, candidate in ipairs(ordered) do yield(candidate) end
-        return
-    end
+    local baseline = first_word and exact[first_word]
+    if not baseline or page_size < 2 then return end
+    if not sentence and first.type ~= "table" and first.type ~= "completion"
+        and first.type ~= "user_table" and first.type ~= "candidate_order" then return end
     for text, candidate in pairs(exact) do
-        if text ~= first.text and enhanced_han_count(text) >= 2 then
+        if recommend and text ~= first_word and enhanced_han_count(text) >= 2 then
             candidate.kind = "R"
             choices[#choices + 1] = candidate
         end
     end
-    local contexts = recent_context(context)
+    local contexts = recent_context(context, sentence and sentence.previous)
     local margin, separation, min_gain = thresholds(context)
     if short then separation = math.max(separation, 0.25) end
     local eligible = {}
     for _, item in ipairs(choices) do
         local recommendation = item.kind ~= "C"
-        if item.text ~= first.text and (recommendation or not visible[item.text]) then
+        if item.text ~= first_word and (recommendation or not visible[item.text]) then
             local preference = math.max(0, preference_count(env, code, contexts, item.text))
             item.rank = item.score + math.min(1.05, 0.35 * math.log(1 + preference))
             if recommendation then
@@ -356,13 +417,50 @@ local function enhanced_filter(input, env, context, segment, code)
         best = clear_winner(legacy, runner)
     end
     best = best or clear_winner(eligible[1], eligible[2])
-    local label = best and (best.kind == "C" and "〔纠错〕" or "〔推荐〕")
-    if best then env.shown = { best.text, code = code } end
+    if best then return best.text, best.kind == "C" and "〔纠错〕" or "〔推荐〕" end
+end
+
+local function enhanced_filter(input, env, context, segment, code)
+    local ordered, visible = {}, {}
+    for candidate in input:iter() do
+        ordered[#ordered + 1] = candidate
+        visible[candidate.text] = true
+    end
+    local best, label = choose_second(env, context, code, ordered[1], visible)
+    if best then env.shown = { best, code = code } end
     for position, candidate in ipairs(ordered) do
-        if position == 1 or not best or candidate.text ~= best.text then yield(candidate) end
+        if position == 1 or not best or candidate.text ~= best then yield(candidate) end
         if best and position == 1 then
-            yield(Candidate(CORRECTION_TYPE, segment.start, segment._end, best.text, label))
+            yield(Candidate(CORRECTION_TYPE, segment.start, segment._end, best, label))
         end
+    end
+end
+
+local function sentence_filter(input, env, context, segment)
+    -- Translation is a lazy, consuming iterator. Inspect just the real first
+    -- candidate; preserve it and all partial rows even on older Lua bindings.
+    local iter, state, last = input:iter()
+    local head = iter(state, last)
+    local ok, target = pcall(sentence_target, context, segment, head, context.input or "", env.sentence_affix)
+    if not ok then target = nil end
+    local snapshot = target and target.snapshot or ""
+    if context:get_property("xmjd6_msime_sentence") ~= snapshot then
+        context:set_property("xmjd6_msime_sentence", snapshot)
+    end
+    if not head then return end
+    local start, stop = segment.start, segment._end
+    local suggestion
+    if target and context:get_property("xmjd6_msime_request_missing") == target.header then
+        target.enhanced = context:get_property("xmjd6_msime_enhanced") == "1"
+            and has_two_han_context(context, target.previous)
+        local text, label = choose_second(env, context, target.code, head, {}, target)
+        if text then suggestion = Candidate(CORRECTION_TYPE, start, stop, target.prefix .. text, label) end
+    end
+    yield(head)
+    if suggestion then yield(suggestion) end
+    for candidate in iter, state, head do
+        if not suggestion or candidate.start ~= start or candidate._end ~= stop
+            or candidate.text ~= suggestion.text then yield(candidate) end
     end
 end
 
@@ -377,6 +475,13 @@ local function filter(input, env)
     apply_reset(env, context)
 
     local segment = context.composition and context.composition:back()
+    if context:get_property("xmjd6_msime_sentence_enabled") == "1" then
+        if segment and segment:has_tag("sentence_mode") then
+            return sentence_filter(input, env, context, segment)
+        elseif context:get_property("xmjd6_msime_sentence") ~= "" then
+            context:set_property("xmjd6_msime_sentence", "")
+        end
+    end
     local code = context.input or ""
     local short = #code == 2
     if not segment or not segment:has_tag("abc")
@@ -503,6 +608,9 @@ local function init(env)
     end)
 
     local context = env.engine.context
+    local config = env.engine.schema and env.engine.schema.config
+    local affix = config and config:get_string("sentence_mode/prefix")
+    env.sentence_affix = affix and affix:match("^[a-z']$") and affix or nil
     if context and context.property_update_notifier then
         env.property_connection = context.property_update_notifier:connect(function(current, name)
             if (name == "xmjd6_before_cursor" or name == "xmjd6_msime_scores"
@@ -522,6 +630,9 @@ local function init(env)
         if context.commit_notifier then
             env.commit_connection = context.commit_notifier:connect(function(current)
                 learn_feedback(env, current)
+                if current:get_property("xmjd6_msime_sentence") ~= "" then
+                    current:set_property("xmjd6_msime_sentence", "")
+                end
             end)
         end
     end

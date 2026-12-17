@@ -30,11 +30,12 @@ local function is_han_codepoint(code)
         or (code >= 0x20000 and code <= 0x3134f)
 end
 
-local function has_two_han_context(context)
+local function has_two_han_context(context, prefix)
     local ok, supplied = pcall(function() return context:get_property("xmjd6_before_cursor") end)
     if not ok or type(supplied) ~= "string" or string.byte(supplied, 1) ~= 1 then return false end
     local count = 0
-    for _, code in utf8.codes(string.sub(supplied, 2)) do
+    local text = supplied:sub(2) .. (prefix or "")
+    for _, code in utf8.codes(text:sub(utf8.offset(text, -64) or 1)) do
         if is_han_codepoint(code) then
             count = count + 1
             if count >= 2 then return true end
@@ -149,16 +150,16 @@ local function omissions(input, segment, env, seen_text, terminal_only, deadline
     return groups
 end
 
-local function build_pool(input, segment, env, short, enhanced)
+local function build_pool(input, segment, env, short, enhanced, sentence)
     local context = env.engine.context
     -- The host app installs this translator only into 键道6-family schemas; no ID check here.
     if not input or not segment or #input < (enhanced and 2 or (short and 2 or 4)) or #input > 6
         or not input:match("^[a-z]+$") or not segment:has_tag("abc")
         or segment.start ~= 0 or segment._end ~= #input
-        or context:get_property("xmjd6_context_features_enabled") ~= "1" then
+        or (not sentence and context:get_property("xmjd6_context_features_enabled") ~= "1") then
         return
     end
-    local epoch = context:get_property("xmjd6_msime_epoch")
+    local epoch = sentence and sentence.epoch or context:get_property("xmjd6_msime_epoch")
     if epoch == "" then return end
     -- Short codes are also prefixes. Only the Host's delayed request may
     -- trigger the expensive lookups; ordinary typing and top-up stay unchanged.
@@ -170,7 +171,7 @@ local function build_pool(input, segment, env, short, enhanced)
     local legacy_two_code = #input == 2 and context:get_property("xmjd6_msime_short_request") == epoch .. "\t" .. input
     if enhanced and (context:get_property("xmjd6_msime_enhanced") ~= "1"
         or context:get_property("xmjd6_msime_request_missing") ~= header
-        or not has_two_han_context(context) or (#input <= 3 and input:match("^[avuio]"))) then return end
+        or not has_two_han_context(context, sentence and sentence.previous) or (#input <= 3 and input:match("^[avuio]"))) then return end
     -- A delayed enhanced request can replace the ordinary pool for this code.
     if not enhanced and context:get_property("xmjd6_msime_pool"):sub(1, #header + 1) == header .. "\n" then return end
     local lines = { header }
@@ -182,6 +183,9 @@ local function build_pool(input, segment, env, short, enhanced)
         count = count + 1
         lines[#lines + 1] = kind .. "\t" .. text .. "\t" .. code
     end
+    -- The sentence decoder can pick a different homocode or split a tail
+    -- across dictionary entries. The actual first row is the scoring baseline.
+    if sentence then append("L", sentence.word, input) end
     local function add_missing(groups, limit)
         for depth = 1, MAX_POOL do
             local found = false
@@ -213,7 +217,7 @@ local function build_pool(input, segment, env, short, enhanced)
         group.hits[#group.hits + 1] = candidate.text
         group.codes[#group.codes + 1] = code
     end
-    local completion_baseline
+    local completion_baseline, saw_exact
     local existing = translator:query(input, segment)
     if existing then
         local inspected = 0
@@ -224,6 +228,7 @@ local function build_pool(input, segment, env, short, enhanced)
                     completion_baseline = completion_baseline or candidate.text
                     remember_completion(candidate)
                 elseif count < legal_limit then
+                    saw_exact = true
                     append("L", candidate.text, input)
                 end
             end
@@ -246,7 +251,7 @@ local function build_pool(input, segment, env, short, enhanced)
                 for candidate in translation:iter() do
                     if supported(candidate, false) then
                         if candidate.type == "completion" then remember_completion(candidate)
-                        elseif count < legal_limit then append("L", candidate.text, input) end
+                        elseif count < legal_limit then saw_exact = true; append("L", candidate.text, input) end
                     end
                     inspected = inspected + 1
                     if inspected >= PREFIX_INSPECTION_LIMIT or os.clock() >= deadline
@@ -258,7 +263,7 @@ local function build_pool(input, segment, env, short, enhanced)
     end
     -- A hidden pool must never turn a spelling with no normal candidate into an
     -- automatic first choice. At least one legal baseline is required for scoring.
-    if count == 0 then
+    if count == 0 or (sentence and #input <= 3 and not saw_exact) then
         context:set_property("xmjd6_msime_pool", "")
         return
     end
@@ -366,6 +371,25 @@ local function build_pool(input, segment, env, short, enhanced)
     -- corrections, after completion/simplification filters and deduplication.
 end
 
+local function sentence_pool(context, segment, env)
+    local snapshot = context:get_property("xmjd6_msime_sentence")
+    local header, raw, word, previous = snapshot:match("^([^\n]+)\n([^\n]+)\n([^\n]+)\n(.*)$")
+    if not header or header ~= context:get_property("xmjd6_msime_request_missing")
+        or raw ~= context.input or segment._end ~= #raw or context.caret_pos ~= #raw
+        or context:get_property("xmjd6_msime_sentence_enabled") ~= "1"
+        or not context:get_option("sentence_mode_enabled") or context:get_option("ascii_mode") then return end
+    local epoch, code = header:match("^msime2\t(%d+%.[a-f0-9]+)\t([a-z]+)$")
+    if not code or epoch:match("^%d+") ~= context:get_property("xmjd6_msime_epoch")
+        or (#code <= 3 and code:match("^[avuio]")) then return end
+    local enhanced = context:get_property("xmjd6_msime_enhanced") == "1"
+        and has_two_han_context(context, previous)
+    -- Query the ordinary tables without mutating the live sentence segment.
+    local lookup = Segment(0, #code)
+    lookup.tags = { abc = true }
+    build_pool(code, lookup, env, #code == 2 and not enhanced, enhanced,
+        { epoch = epoch, word = word, previous = previous })
+end
+
 local function init(env)
     env.translator = Component.TableTranslator(env.engine, "translator", "table_translator")
     -- Two-key and deletion variants accept only exact hits.
@@ -380,7 +404,9 @@ local function init(env)
         if not input or not current.composition then return end
         -- Do not rebuild the visible menu while preparing hidden candidates.
         local segment = current.composition:back()
-        if name == "xmjd6_msime_short_request" and #input == 2 then
+        if segment and segment:has_tag("sentence_mode") then
+            if name == "xmjd6_msime_request_missing" then sentence_pool(current, segment, env) end
+        elseif name == "xmjd6_msime_short_request" and #input == 2 then
             build_pool(input, segment, env, true, false)
         elseif name == "xmjd6_msime_request_missing" and #input >= 2 and #input <= 6 then
             build_pool(input, segment, env, false, true)
@@ -389,6 +415,7 @@ local function init(env)
 end
 
 local function translate(input, segment, env)
+    if segment and segment:has_tag("sentence_mode") then return end
     build_pool(input, segment, env, false)
 end
 

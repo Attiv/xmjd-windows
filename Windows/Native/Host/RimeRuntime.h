@@ -6,6 +6,7 @@
 #endif
 #include <windows.h>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -52,7 +53,7 @@ public:
     void cancel(std::uint64_t session) override;
     Snapshot snapshot(std::uint64_t session, bool drainCommit = true) override;
     bool correctionAvailable(std::uint64_t session) override;
-    void setCorrectionContext(std::uint64_t session, std::string_view text) override;
+    void setCorrectionContext(std::uint64_t session, std::optional<std::string_view> text) override;
     std::optional<Snapshot> refreshCandidates(std::uint64_t session) override;
 
 private:
@@ -63,11 +64,20 @@ private:
         std::string precedingText;
         std::string pendingPool;
         std::future<std::string> correction;
+        bool correctionEnabled = false;
         bool singleCharacter = false;
         bool enhanced = false;
         bool hasChineseContext = false;
-        std::string shortCode;
-        ULONGLONG shortReadyAt = 0;
+        std::string delayedHeader;
+        ULONGLONG delayedReadyAt = 0;
+    };
+
+    struct CorrectionTarget {
+        std::string header;
+        std::string code;
+        std::string context;
+        bool sentence = false;
+        bool enhanced = false;
     };
 
     bool loadLibrary(int& errorCode);
@@ -90,10 +100,10 @@ private:
     bool probeUpToDate() const;
     void writeEngineProbe();
     void prepareCorrection() noexcept;
-    bool correctionEligible(const Session&, const Snapshot&) const noexcept;
-    void cancelShortCorrection(Session&) noexcept;
+    std::optional<CorrectionTarget> correctionTarget(const Session&, const Snapshot&) const;
+    void cancelDelayedCorrection(Session&) noexcept;
     void queueCorrection(Session&, Snapshot&) noexcept;
-    bool submitCorrectionPool(Session&, std::string_view rawInput);
+    bool submitCorrectionPool(Session&, const CorrectionTarget&);
 
     std::filesystem::path executableDirectory_;
     std::filesystem::path rootDirectory_;

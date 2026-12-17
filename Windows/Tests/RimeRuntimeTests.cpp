@@ -235,9 +235,51 @@ void testEnhancedCorrection(RimeRuntime& runtime, const std::filesystem::path& r
     require(!plain.correctionPending && !plain.candidates.empty() && plain.candidates[0].text == "想不开" &&
             countBadge(plain, "星巴克") == 0, "default OFF should preserve original short code: " + describe(plain));
     clear();
+    runtime.setCorrectionContext(session, "下雨了，你有没有");
+    const auto ordinarySentence = settle(spell("adhef"));
+    require(ordinarySentence.rawInput == "adhef" && ordinarySentence.commitText.empty() &&
+            ordinarySentence.candidates.size() >= 2 && ordinarySentence.candidates[0].text == "岱山" &&
+            ordinarySentence.candidates[1].text == "带伞" && ordinarySentence.candidates[1].comment == "〔纠错〕",
+            "ordinary correction failed inside a sentence: " + describe(ordinarySentence));
+    clear();
+
     prefs.enhanced = true;
     require(xmjd::saveCorrectionPreferences(root, prefs) && xmjd::loadCorrectionPreferences(root).enhanced,
             "enhanced option persisted incorrectly");
+    // The bundled scheme uses 'a'; its space processor inserts apostrophes.
+    constexpr auto sentenceKeys = "awlxx hedm xbk";
+    runtime.setCorrectionContext(session, "");
+    const auto sentenceFirst = spell(sentenceKeys);
+    require(sentenceFirst.correctionPending && sentenceFirst.rawInput == "awlxx'hedm'xbk" &&
+            sentenceFirst.commitText.empty() && !sentenceFirst.candidates.empty() &&
+            sentenceFirst.candidates[0].text == "我想喝点想不开", "unexpected sentence: " + describe(sentenceFirst));
+    const auto sentenceResult = settle(sentenceFirst);
+    require(sentenceResult.rawInput == sentenceFirst.rawInput && sentenceResult.commitText.empty() &&
+            sentenceResult.candidates.size() >= 2 && sentenceResult.candidates[0].text == sentenceFirst.candidates[0].text &&
+            sentenceResult.candidates[1].text == "我想喝点星巴克" && countBadge(sentenceResult, "我想喝点星巴克") == 1,
+            "missing model recommendation from uncommitted prefix: " + describe(sentenceResult));
+    require(runtime.selectCandidate(session, 1) && runtime.snapshot(session).commitText == "我想喝点星巴克" &&
+            runtime.snapshot(session).commitText.empty(), "selection must commit the whole sentence exactly once");
+    clear();
+
+    runtime.setCorrectionContext(session, std::nullopt);
+    require(!spell(sentenceKeys).correctionPending && !runtime.refreshCandidates(session),
+            "private scope reused a previous sentence or inferred from its contents");
+    clear();
+    runtime.setCorrectionContext(session, "");
+    require(spell(sentenceKeys).correctionPending && runtime.processKey(session, 0xff51, 0) &&
+            !runtime.snapshot(session).correctionPending && !runtime.refreshCandidates(session),
+            "moving left in a sentence did not cancel an outstanding request");
+    clear();
+    prefs.enabled = false;
+    require(xmjd::saveCorrectionPreferences(root, prefs), "could not disable sentence correction");
+    runtime.setCorrectionContext(session, "好热啊，");
+    require(!spell(sentenceKeys).correctionPending && !runtime.refreshCandidates(session),
+            "disabled correction still scored a sentence");
+    clear();
+    prefs.enabled = true;
+    require(xmjd::saveCorrectionPreferences(root, prefs), "could not restore correction");
+
     for (const auto* context : {"好热啊，我想喝点", "好热啊,我想喝点"}) {
         runtime.setCorrectionContext(session, context);
         auto initial = spell("xbk");
@@ -698,8 +740,9 @@ void testRuntime(const std::filesystem::path& hostDirectory, const std::filesyst
     stage = "使用 Mac 原模型修正邻键误按和多按一个键";
     // The bundled dictionary has 岱山 at dhef; the Mac demo uses a newer dictionary.
     testCorrection(runtime, root, "dhef", 50, "dhsfa");
-    stage = "两码单字：默认关闭、等待期间可上屏、第三键撤回和停顿后提示";
+    stage = "整句末段纠错与推荐、隐私保护、光标移动和普通三码回归";
     testEnhancedCorrection(runtime, root);
+    stage = "两码单字：默认关闭、等待期间可上屏、第三键撤回和停顿后提示";
     testSingleCharacterCorrection(runtime, root);
 
     stage = "切换拼音方案、重新部署并验证真实拼音候选";

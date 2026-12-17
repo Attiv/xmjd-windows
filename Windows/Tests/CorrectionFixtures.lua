@@ -15,8 +15,8 @@ local function candidates(items)
         return function() index = index + 1; return items[index] end
     end }
 end
-function Candidate(kind, _, _, text, comment)
-    return { type = kind, text = text, comment = comment }
+function Candidate(kind, start, stop, text, comment)
+    return { type = kind, start = start, _end = stop, text = text, comment = comment }
 end
 
 local function fixture(code)
@@ -202,6 +202,85 @@ for _, code in ipairs({ "gy", "gyx", "gyxb", "gyxbv", "gyxbvo" }) do
         and out[2].comment == "〔推荐〕" and out[3] == rows[2], code .. ": original ordering or recommendation failed")
     properties.xmjd6_msime_request_missing = "msime2\t18\t" .. code
     assert(filter(env, rows) == "工薪|原次选", code .. ": expired lease returned recommendation")
+    ranker.fini(env)
+    translator.fini(env)
+end
+
+-- The real first row can be a sentence, unlike the primary dictionary's
+-- first result. Only replace its last, exactly delimited word. Earlier
+-- selected segments are context, not part of the new candidate.
+function Segment(start, stop)
+    return { start = start, _end = stop, has_tag = function(self, tag) return self.tags[tag] end }
+end
+for _, marker in ipairs({ "'", "a" }) do
+    local raw = marker .. "wlxx'hedm'xbk"
+    local env, context, segment, props = fixture(raw)
+    local function phrase(start, stop, text)
+        return Candidate("sentence", start, stop, text)
+    end
+    local selected = { start = 1, _end = 6, status = "kSelected", has_tag = function() return false end,
+        get_selected_candidate = function() return phrase(1, 6, "我想") end }
+    context.composition.toSegmentation = function()
+        return { get_segments = function() return { selected, segment } end }
+    end
+    segment.start = 6
+    segment.has_tag = function(_, tag) return tag == "sentence_mode" end
+    context.get_option = function(_, name) return name == "sentence_mode_enabled" end
+    context.caret_pos = #raw
+    env.engine.schema = { page_size = 5, config = { get_string = function(_, name)
+        if name == "sentence_mode/prefix" then return marker end
+    end } }
+    props.xmjd6_msime_sentence_enabled = "1"
+    props.xmjd6_msime_enhanced = "1"
+    props.xmjd6_context_features_enabled = "0"
+    props.xmjd6_before_cursor = "\1"
+    local head = phrase(6, #raw, "喝点想不开")
+    local original = phrase(6, #raw, "喝点星巴克")
+    local partial = phrase(6, 11, "喝点星巴克")
+    local sentence = { word_lengths = { 5, 3 }, entrys = { { text = "喝点" }, { text = "想不开" } } }
+    head.get_genuine = function() return { to_sentence = function() return sentence end } end
+    local function render()
+        local out = {}
+        yield = function(candidate) out[#out + 1] = candidate end
+        ranker.func(candidates({head, original, partial}), env)
+        assert(out[1] == head and #out == 3 and out[3] == partial, "lost original first or partial candidate")
+        return out[2]
+    end
+    ranker.init(env)
+    assert(render() == original)
+    local header = assert((props.xmjd6_msime_sentence or ""):match("^([^\n]+)\n" .. raw .. "\n想不开\n我想喝点$"),
+        "missing sentence target, selected prefix or actual baseline")
+    assert(header:match("^msime2\t19%.[%da-f]+\txbk$"))
+    local queries = 0
+    Component = { TableTranslator = function()
+        return { query = function(_, code, lookup)
+            queries = queries + 1
+            assert(lookup ~= segment and lookup.start == 0 and lookup._end == 3 and lookup:has_tag("abc"))
+            if code == "xbk" then return candidates({ Candidate("table", 0, 3, "异词") }) end
+            if code == "xbko" then return candidates({ Candidate("table", 0, 4, "星巴克") }) end
+        end }
+    end }
+    translator.init(env)
+    translator.func(raw, segment, env)
+    assert(queries == 0, "initial render must not query the sentence pool")
+    props.xmjd6_msime_request_missing = header
+    context.property_update_notifier.callback(context, "xmjd6_msime_request_missing")
+    local pool = props.xmjd6_msime_pool or ""
+    assert(pool:find(header .. "\nL\t想不开\txbk", 1, true) == 1 and pool:find("\nM\t星巴克\txbko", 1, true),
+        "sentence pool needs first-row baseline and hidden completion")
+    props.xmjd6_msime_scores = header .. "\nL\t想不开\txbk\t-6\t-1\nM\t星巴克\txbko\t-2\t2"
+    local next_row = render()
+    assert(next_row ~= original and next_row.start == 6 and next_row._end == #raw
+        and next_row.comment == "〔推荐〕" and next_row.text == "喝点星巴克", "wrong sentence span or duplicated text")
+    selected.get_selected_candidate = function() return phrase(1, 6, "我先") end
+    assert(render() == original and not props.xmjd6_msime_sentence:find(header, 1, true), "stale prefix accepted")
+    context.caret_pos = #raw - 1
+    assert(render() == original and props.xmjd6_msime_sentence == "", "editing an earlier word")
+    context.caret_pos = #raw
+    sentence.word_lengths[2] = 4
+    assert(render() == original and props.xmjd6_msime_sentence == "", "split inside a dictionary entry")
+    head.get_genuine = nil
+    assert(render() == original, "unavailable librime-lua sentence API")
     ranker.fini(env)
     translator.fini(env)
 end

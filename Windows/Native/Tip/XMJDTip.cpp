@@ -18,6 +18,7 @@
 #include <fstream>
 #include <memory>
 #include <new>
+#include <optional>
 #include <string>
 #include <utility>
 
@@ -1003,28 +1004,31 @@ bool privateInputScope(ITfContext* context, TfEditCookie cookie, ITfRange* range
     return protect;
 }
 
-ULONG readBeforeCaret(ITfContext* context, TfEditCookie cookie, wchar_t* buffer, ULONG capacity) {
+std::optional<ULONG> readBeforeCaret(ITfContext* context, TfEditCookie cookie, wchar_t* buffer, ULONG capacity) {
     TF_SELECTION selection{};
     ULONG fetched = 0;
     const auto selected = context->GetSelection(cookie, TF_DEFAULT_SELECTION, 1, &selection, &fetched);
     ComPtr<ITfRange> range;
     range.Attach(selection.range);
-    if (FAILED(selected) || !fetched || !range || privateInputScope(context, cookie, range.Get())) return 0;
+    if (FAILED(selected) || !fetched || !range || privateInputScope(context, cookie, range.Get())) return std::nullopt;
     BOOL empty = FALSE;
-    if (FAILED(range->IsEmpty(cookie, &empty)) || !empty) return 0;
-    if (FAILED(range->Collapse(cookie, TF_ANCHOR_START))) return 0;
+    if (FAILED(range->IsEmpty(cookie, &empty)) || !empty) return std::nullopt;
+    if (FAILED(range->Collapse(cookie, TF_ANCHOR_START))) return std::nullopt;
     LONG shifted = 0;
-    if (FAILED(range->ShiftStart(cookie, -static_cast<LONG>(capacity), &shifted, nullptr)) || shifted >= 0 ||
-        privateInputScope(context, cookie, range.Get())) return 0;
+    if (FAILED(range->ShiftStart(cookie, -static_cast<LONG>(capacity), &shifted, nullptr)) || shifted > 0 ||
+        privateInputScope(context, cookie, range.Get())) return std::nullopt;
+    if (shifted == 0) return 0; // Start of a readable document, not a private field.
     ULONG length = 0;
-    return SUCCEEDED(range->GetText(cookie, 0, buffer, capacity, &length)) && length <= capacity ? length : 0;
+    if (FAILED(range->GetText(cookie, 0, buffer, capacity, &length)) || !length || length > capacity) return std::nullopt;
+    return length;
 }
 
-std::string textBeforeSelection(ITfContext* context, TfEditCookie cookie) {
+std::optional<std::string> textBeforeSelection(ITfContext* context, TfEditCookie cookie) {
     wchar_t buffer[128]{};
-    const ULONG length = readBeforeCaret(context, cookie, buffer, ARRAYSIZE(buffer));
-    if (!length) return {};
-    std::wstring_view text(buffer, length);
+    const auto length = readBeforeCaret(context, cookie, buffer, ARRAYSIZE(buffer));
+    if (!length) return std::nullopt;
+    if (*length == 0) return std::string{};
+    std::wstring_view text(buffer, *length);
     if (text.front() >= 0xdc00 && text.front() <= 0xdfff) text.remove_prefix(1);
     std::size_t start = text.size();
     for (unsigned n = 0; n < 64 && start > 0; ++n) {
@@ -1648,11 +1652,11 @@ HRESULT XMJDTip::process(EditSession* edit, TfEditCookie cookie) {
         request.keycode = edit->keycode_;
         request.modifiers = edit->modifiers_;
         if (correctionAvailable_ && !asciiMode_ && !composition_ && acknowledgedRaw_.empty() &&
-            edit->keycode_ >= 'a' && edit->keycode_ <= 'z' &&
+            ((edit->keycode_ >= 'a' && edit->keycode_ <= 'z') || edit->keycode_ == '\'') &&
             (edit->modifiers_ & ~(kMaskShift | kMaskLock)) == 0) {
             // Don't read editor content while the user has switched correction off.
-            request.precedingText = loadCorrectionPreferences(xmjd::win::dataRoot()).enabled ?
-                textBeforeSelection(context_, cookie) : std::string{};
+            if (loadCorrectionPreferences(xmjd::win::dataRoot()).enabled)
+                request.precedingText = textBeforeSelection(context_, cookie);
         }
         Response response;
         // 一旦发送，超时后的处理状态不确定，禁止把同一按键再交给宿主。

@@ -122,8 +122,10 @@ Response BrokerConnection::dispatch(const Request& request) {
             return response;
         }
         if (request.operation == Operation::ProcessKey) {
-            if (session.correction && request.precedingText)
-                engine_.setCorrectionContext(session.engineId, *request.precedingText);
+            // The engine only accepts a context change while idle. An absent
+            // context at that point must revoke the previous composition's access.
+            if (session.correction)
+                engine_.setCorrectionContext(session.engineId, request.precedingText);
             if (!engine_.processKey(session.engineId, request.keycode, request.modifiers)) {
                 Response response = resultFor(request, Status::Ok);
                 // Rime's ascii_composer can commit/toggle on a modifier release

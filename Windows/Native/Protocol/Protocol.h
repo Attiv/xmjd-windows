@@ -41,7 +41,9 @@ struct Request {
     bool convert = true;
     bool wantsAppearance = false; // Opt-in on CreateSession; legacy replies stay unchanged.
     bool supportsCorrection = false;
-    std::optional<std::string> precedingText; // Present only at composition start; never stored by IPC.
+    // Present only at composition start; never stored by IPC. An empty string
+    // means an accessible empty editor. Private/unavailable scopes omit it.
+    std::optional<std::string> precedingText;
 };
 struct Candidate {
     std::string text;
@@ -104,7 +106,7 @@ public:
     // 默认一次性取出 commit；drainCommit=false 返回空 commitText，保留待提交内容。
     virtual Snapshot snapshot(std::uint64_t session, bool drainCommit = true) = 0;
     virtual bool correctionAvailable(std::uint64_t) { return false; }
-    virtual void setCorrectionContext(std::uint64_t, std::string_view) {}
+    virtual void setCorrectionContext(std::uint64_t, std::optional<std::string_view>) {}
     virtual std::optional<Snapshot> refreshCandidates(std::uint64_t) { return std::nullopt; }
 };
 } // namespace xmjd
