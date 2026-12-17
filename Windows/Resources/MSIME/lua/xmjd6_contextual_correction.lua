@@ -377,7 +377,7 @@ local function sentence_pool(context, segment, env)
     if not header or header ~= context:get_property("xmjd6_msime_request_missing")
         or raw ~= context.input or segment._end ~= #raw or context.caret_pos ~= #raw
         or context:get_property("xmjd6_msime_sentence_enabled") ~= "1"
-        or not context:get_option("sentence_mode_enabled") or context:get_option("ascii_mode") then return end
+        or context:get_option("ascii_mode") then return end
     local epoch, code = header:match("^msime2\t(%d+%.[a-f0-9]+)\t([a-z]+)$")
     if not code or epoch:match("^%d+") ~= context:get_property("xmjd6_msime_epoch")
         or (#code <= 3 and code:match("^[avuio]")) then return end
@@ -404,8 +404,10 @@ local function init(env)
         if not input or not current.composition then return end
         -- Do not rebuild the visible menu while preparing hidden candidates.
         local segment = current.composition:back()
-        if segment and segment:has_tag("sentence_mode") then
-            if name == "xmjd6_msime_request_missing" then sentence_pool(current, segment, env) end
+        -- Only the ranker knows whether this was a genuine multiword
+        -- first row, with or without a configured affix.
+        if current:get_property(name):match("^msime2\t%d+%.") then
+            if segment and name == "xmjd6_msime_request_missing" then sentence_pool(current, segment, env) end
         elseif name == "xmjd6_msime_short_request" and #input == 2 then
             build_pool(input, segment, env, true, false)
         elseif name == "xmjd6_msime_request_missing" and #input >= 2 and #input <= 6 then
@@ -415,7 +417,6 @@ local function init(env)
 end
 
 local function translate(input, segment, env)
-    if segment and segment:has_tag("sentence_mode") then return end
     build_pool(input, segment, env, false)
 end
 

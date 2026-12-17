@@ -1652,7 +1652,9 @@ HRESULT XMJDTip::process(EditSession* edit, TfEditCookie cookie) {
         request.keycode = edit->keycode_;
         request.modifiers = edit->modifiers_;
         if (correctionAvailable_ && !asciiMode_ && !composition_ && acknowledgedRaw_.empty() &&
-            ((edit->keycode_ >= 'a' && edit->keycode_ <= 'z') || edit->keycode_ == '\'') &&
+            // The active Rime schema can use a non-letter affix. Preserve
+            // the existing input-scope and empty-selection privacy checks.
+            edit->keycode_ >= 0x21 && edit->keycode_ <= 0x7e &&
             (edit->modifiers_ & ~(kMaskShift | kMaskLock)) == 0) {
             // Don't read editor content while the user has switched correction off.
             if (loadCorrectionPreferences(xmjd::win::dataRoot()).enabled)

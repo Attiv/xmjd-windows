@@ -1124,8 +1124,8 @@ std::optional<RimeRuntime::CorrectionTarget> RimeRuntime::correctionTarget(
     if (api_->get_property(state.id, "xmjd6_msime_sentence", text, sizeof(text)) && text[0]) {
         // Only the ranker sees Rime's true word boundaries. Validate its
         // four-line snapshot against the current composition and first row.
-        if (!RIME_API_AVAILABLE(api_, get_caret_pos) || api_->get_caret_pos(state.id) != raw.size() ||
-            !api_->get_option(state.id, "sentence_mode_enabled")) return std::nullopt;
+        if (!RIME_API_AVAILABLE(api_, get_caret_pos) || api_->get_caret_pos(state.id) != raw.size())
+            return std::nullopt;
         std::string_view fields(text);
         const auto take = [&]() -> std::string_view {
             const auto pos = fields.find('\n');
@@ -1149,8 +1149,7 @@ std::optional<RimeRuntime::CorrectionTarget> RimeRuntime::correctionTarget(
             return std::nullopt;
         const auto code = header.substr(separator + 1);
         if (!correction::validCode(code) || code.size() >= raw.size() ||
-            raw.compare(raw.size() - code.size(), code.size(), code) != 0 ||
-            (raw.size() != 1 + code.size() && raw[raw.size() - code.size() - 1] != '\''))
+            raw.compare(raw.size() - code.size(), code.size(), code) != 0)
             return std::nullopt;
         target.header = header;
         target.code = code;

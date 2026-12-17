@@ -212,32 +212,53 @@ end
 function Segment(start, stop)
     return { start = start, _end = stop, has_tag = function(self, tag) return self.tags[tag] end }
 end
-for _, marker in ipairs({ "'", "a" }) do
-    local raw = marker .. "wlxx'hedm'xbk"
+-- Real schema fields, including a nonstandard affix namespace and tag.
+local function configure(env, marker)
+    local options = {
+        ["engine/segmentors/@0"] = "affix_segmentor@custom",
+        ["engine/translators/@0"] = "table_translator@custom",
+        ["translator/dictionary"] = "xmjd6.extended",
+        ["custom/dictionary"] = "xmjd6.extended",
+        ["custom/tag"] = "custom_sentence",
+        ["custom/prefix"] = marker,
+        ["custom/enable_sentence"] = true,
+        ["translator/enable_sentence"] = marker == "",
+    }
+    env.engine.schema = { page_size = 5, config = {
+        get_list = function() return { size = 1 } end,
+        get_string = function(_, name) return options[name] end,
+        get_bool = function(_, name) return options[name] end,
+    } }
+    return options
+end
+
+for _, marker in ipairs({ "'", "a", "::", "" }) do
+    local separator = marker == "" and "" or "'"
+    local raw = marker .. "wlxx" .. separator .. "hedm" .. separator .. "xbk"
+    local start = #marker + 4 + #separator
+    local tag = marker == "" and "abc" or "custom_sentence"
     local env, context, segment, props = fixture(raw)
-    local function phrase(start, stop, text)
-        return Candidate("sentence", start, stop, text)
+    local function phrase(first, stop, text)
+        return Candidate("sentence", first, stop, text)
     end
-    local selected = { start = 1, _end = 6, status = "kSelected", has_tag = function() return false end,
-        get_selected_candidate = function() return phrase(1, 6, "我想") end }
+    local selected = { start = #marker, _end = start, status = "kSelected",
+        has_tag = function(_, name) return name == tag end,
+        get_selected_candidate = function() return phrase(#marker, start, "我想") end }
     context.composition.toSegmentation = function()
         return { get_segments = function() return { selected, segment } end }
     end
-    segment.start = 6
-    segment.has_tag = function(_, tag) return tag == "sentence_mode" end
-    context.get_option = function(_, name) return name == "sentence_mode_enabled" end
+    segment.start = start
+    segment.has_tag = selected.has_tag
     context.caret_pos = #raw
-    env.engine.schema = { page_size = 5, config = { get_string = function(_, name)
-        if name == "sentence_mode/prefix" then return marker end
-    end } }
+    configure(env, marker)
     props.xmjd6_msime_sentence_enabled = "1"
     props.xmjd6_msime_enhanced = "1"
     props.xmjd6_context_features_enabled = "0"
     props.xmjd6_before_cursor = "\1"
-    local head = phrase(6, #raw, "喝点想不开")
-    local original = phrase(6, #raw, "喝点星巴克")
-    local partial = phrase(6, 11, "喝点星巴克")
-    local sentence = { word_lengths = { 5, 3 }, entrys = { { text = "喝点" }, { text = "想不开" } } }
+    local head = phrase(start, #raw, "喝点想不开")
+    local original = phrase(start, #raw, "喝点星巴克")
+    local partial = phrase(start, #raw - 3, "喝点星巴克")
+    local sentence = { word_lengths = { 4 + #separator, 3 }, entrys = { { text = "喝点" }, { text = "想不开" } } }
     head.get_genuine = function() return { to_sentence = function() return sentence end } end
     local function render()
         local out = {}
@@ -270,9 +291,9 @@ for _, marker in ipairs({ "'", "a" }) do
         "sentence pool needs first-row baseline and hidden completion")
     props.xmjd6_msime_scores = header .. "\nL\t想不开\txbk\t-6\t-1\nM\t星巴克\txbko\t-2\t2"
     local next_row = render()
-    assert(next_row ~= original and next_row.start == 6 and next_row._end == #raw
+    assert(next_row ~= original and next_row.start == start and next_row._end == #raw
         and next_row.comment == "〔推荐〕" and next_row.text == "喝点星巴克", "wrong sentence span or duplicated text")
-    selected.get_selected_candidate = function() return phrase(1, 6, "我先") end
+    selected.get_selected_candidate = function() return phrase(#marker, start, "我先") end
     assert(render() == original and not props.xmjd6_msime_sentence:find(header, 1, true), "stale prefix accepted")
     context.caret_pos = #raw - 1
     assert(render() == original and props.xmjd6_msime_sentence == "", "editing an earlier word")
@@ -283,4 +304,44 @@ for _, marker in ipairs({ "'", "a" }) do
     assert(render() == original, "unavailable librime-lua sentence API")
     ranker.fini(env)
     translator.fini(env)
+end
+
+-- No explicit separators or previously selected segments. Six total
+-- letters can be a real sentence OR one ordinary code; never guess.
+for _, code in ipairs({"xb", "xbk", "fswt", "gyxbv", "gyxbvo"}) do
+    local raw = "wlxx" .. code
+    local env, context, segment, props = fixture(raw)
+    configure(env, "")
+    context.caret_pos = #raw
+    props.xmjd6_msime_sentence_enabled = "1"
+    local head = Candidate("sentence", 0, #raw, "我想某词")
+    local sentence = { word_lengths = {4, #code}, entrys = {{text = "我想"}, {text = "某词"}} }
+    head.get_genuine = function() return { to_sentence = function() return sentence end } end
+    ranker.init(env)
+    assert(filter(env, {head}) == head.text)
+    assert(props.xmjd6_msime_sentence:find("\t" .. code .. "\n" .. raw .. "\n某词\n我想", 1, true))
+    head._end = #raw - 1
+    assert(filter(env, {head}) == head.text and props.xmjd6_msime_sentence == "", "partial row treated as full")
+    head._end = #raw
+    sentence.word_lengths[1] = 3
+    assert(filter(env, {head}) == head.text and props.xmjd6_msime_sentence == "", "invalid full span")
+    sentence.word_lengths[1] = 4
+    segment.tags = {abc = true, reverse_lookup = true}
+    segment.has_tag = function(_, tag) return segment.tags[tag] end
+    assert(filter(env, {head}) == head.text and props.xmjd6_msime_sentence == "", "reverse lookup intercepted")
+    ranker.fini(env)
+end
+
+do
+    local env, context, _, props = fixture("xbk")
+    configure(env, "")
+    props.xmjd6_msime_sentence_enabled = "1"
+    props.xmjd6_msime_enhanced = "1"
+    props.xmjd6_msime_request_missing = "msime2\t19\txbk"
+    context.caret_pos = 3
+    score(props, "xbk", "L\t想不开\txbk\t-9\t-1\nM\t星巴克\txbko\t-1\t3")
+    ranker.init(env)
+    assert(filter(env, {Candidate("table", 0, 3, "想不开"), Candidate("table", 0, 3, "小百科")})
+        == "想不开|星巴克|小百科", "streaming mode broke ordinary candidate iterator")
+    ranker.fini(env)
 end

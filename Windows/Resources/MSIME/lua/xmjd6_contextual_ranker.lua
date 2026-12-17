@@ -97,55 +97,123 @@ local function hash(value)
     return string.format("%08x%08x", left, right)
 end
 
--- Host opt-in. The scheme's leading marker is a phony affix. Rime can
--- return a table hit or a Sentence spanning multiple words. Split only at
--- an actual word boundary, never by guessing text/code lengths.
-local function sentence_target(context, segment, head, raw, affix)
-    if not head or not context:get_option("sentence_mode_enabled") or context:get_option("ascii_mode")
-        or context.caret_pos ~= #raw or segment._end ~= #raw or segment.start < 1
-        or head.start ~= segment.start or head._end ~= segment._end
-        or #raw > 4096 or not affix or raw:sub(1, 1) ~= affix then return end
-    local body = raw:sub(2)
-    -- Windows bundles an a-prefix scheme; imported schemes may use an apostrophe.
-    -- Embedded apostrophes are word boundaries, not an extra leading marker.
-    if not body:match("^[a-z;][a-z;']*$") or body:find("''", 1, true) then return end
-    local code = body:match("'([a-z]+)$") or body:match("^([a-z]+)$")
-    if not code or #code < 2 or #code > 6 or #raw - #code < segment.start then return end
-    local word, prefix = head.text, ""
-    if #raw - #code > segment.start then
-        local sentence = head:get_genuine():to_sentence()
-        if not sentence then return end
-        local lengths, entries = sentence.word_lengths, sentence.entrys
-        if #lengths ~= #entries then return end
-        local consumed = 0
-        word = ""
-        for i = #entries, 1, -1 do
-            consumed = consumed + lengths[i]
-            word = entries[i].text .. word
-            if consumed >= #code then break end
+-- Resolve the deployed schema once. Only match active affix segments backed
+-- by a sentence-enabled table in this schema's own dictionary, never the
+-- reverse-lookup, English or command namespaces that also have prefixes.
+local function sentence_schemes(config)
+    local affixes = {}
+    if not config then return affixes end
+    local function components(section, pattern)
+        local path = "engine/" .. section
+        local entries, list = config:get_list(path), {}
+        for i = 0, (entries and entries.size or 0) - 1 do
+            local name = config:get_string(path .. "/@" .. i)
+            local namespace = name and name:match(pattern)
+            if namespace then list[#list + 1] = namespace end
         end
-        if consumed ~= #code or word == "" or #word >= #head.text or head.text:sub(-#word) ~= word then return end
-        prefix = head.text:sub(1, #head.text - #word)
-    elseif head.type ~= "table" and head.type ~= "user_table" and head.type ~= "completion"
-        and head.type ~= "sentence" and head.type ~= "candidate_order" then return end
-    if word == "" or word:find("[%c]") or utf8.len(word) > 16 then return end
+        return list
+    end
+    local tags = {}
+    local dictionary = config:get_string("translator/dictionary")
+    for _, ns in ipairs(components("translators", "^table_translator@(.+)$")) do
+        if dictionary and config:get_string(ns .. "/dictionary") == dictionary
+            and config:get_bool(ns .. "/enable_sentence") then
+            tags[config:get_string(ns .. "/tag") or ns] = true
+        end
+    end
+    for _, ns in ipairs(components("segmentors", "^affix_segmentor@(.+)$")) do
+        local tag = config:get_string(ns .. "/tag") or ns
+        local prefix = config:get_string(ns .. "/prefix")
+        if tags[tag] and prefix and prefix ~= "" and not prefix:find("%c") then
+            -- The schema's sentence_mode_enabled switch only injects
+            -- separators; the live tag and decoder define the actual mode.
+            affixes[#affixes + 1] = { tag = tag, prefix = prefix }
+        end
+    end
+    return affixes
+end
+
+local function sentence_affix(env, segment, raw)
+    for _, affix in ipairs(env.sentence_affixes or {}) do
+        if segment:has_tag(affix.tag) and segment.start >= #affix.prefix
+            and raw:sub(1, #affix.prefix) == affix.prefix then return affix end
+    end
+end
+
+-- Keep a user-delimited tail together if the decoder split it across
+-- multiple entries. For uninterrupted input, take the actual last word,
+-- never a guessed two-to-six-key suffix of a longer dictionary entry.
+local function sentence_tail(sentence, body, text, delimiters)
+    local lengths, entries = sentence.word_lengths, sentence.entrys
+    if #entries < 2 or #lengths ~= #entries then return end
+    local total, words = 0, {}
+    for i, entry in ipairs(entries) do
+        if lengths[i] <= 0 or entry.text == "" then return end
+        total = total + lengths[i]
+        words[i] = entry.text
+    end
+    if total ~= #body or table.concat(words) ~= text then return end
+    local width = lengths[#entries]
+    for i = #body, 1, -1 do
+        if delimiters:find(body:sub(i, i), 1, true) then
+            if #body - i <= 6 then width = #body - i end
+            break
+        end
+    end
+    if width < 2 or width > 6 then return end
+    local consumed = 0
+    for i = #entries, 2, -1 do
+        consumed = consumed + lengths[i]
+        if consumed == width then
+            return body:sub(-width), table.concat(words, "", i), table.concat(words, "", 1, i - 1)
+        end
+        if consumed > width then return end
+    end
+end
+
+local function sentence_target(env, context, segment, head, raw, affix, sentence)
+    local offset = affix and #affix.prefix or 0
+    if not head or context:get_option("ascii_mode")
+        or context.caret_pos ~= #raw or segment._end ~= #raw or raw:find("%c")
+        or head.start ~= segment.start or head._end ~= segment._end or #raw > 4096 then return end
+    -- An ordinary stream must not also be a recognizer command or a
+    -- reverse-lookup segment, even when a custom schema retains "abc".
+    if not affix then
+        for tag in pairs(segment.tags or {}) do
+            if tag ~= "abc" then return end
+        end
+    end
+    local body = raw:sub(segment.start + 1)
+    local code, word, prefix
+    if sentence then
+        code, word, prefix = sentence_tail(sentence, body, head.text, env.sentence_delimiters)
+    elseif (affix or segment.start > 0) and (head.type == "table" or head.type == "user_table"
+        or head.type == "completion" or head.type == "candidate_order") then
+        code, word, prefix = body, head.text, ""
+    end
+    if not code or not code:match("^[a-z]+$") or #code < 2 or #code > 6
+        or word == "" or word:find("%c") or utf8.len(word) > 16 then return end
 
     -- Previously selected segments provide context, but Rime itself commits
     -- them. Only the prefix INSIDE the current segment belongs in the new row.
     local previous = ""
-    if segment.start > 1 then
+    if segment.start > offset then
+        local covered = offset
         for _, prior in ipairs(context.composition:toSegmentation():get_segments()) do
             if prior.start >= segment.start then break end
-            if not prior:has_tag("phony") then
-                if prior.status ~= "kSelected" and prior.status ~= "kConfirmed" then return end
+            if prior._end > offset then
+                if prior.start ~= covered or (prior.status ~= "kSelected" and prior.status ~= "kConfirmed")
+                    or not (prior:has_tag("abc") or (affix and prior:has_tag(affix.tag))) then return end
                 local selected = prior:get_selected_candidate()
                 if not selected or selected._end ~= prior._end then return end
                 previous = previous .. selected.text
+                covered = prior._end
             end
         end
+        if covered ~= segment.start or previous == "" then return end
     end
     previous = previous .. prefix
-    if previous:find("[%c]") then return end
+    if previous:find("%c") then return end
     previous = previous:sub(utf8.offset(previous, -64) or 1)
     local token = hash(table.concat({ raw, segment.start, previous, head.text }, "\0"))
     local header = "msime2\t" .. context:get_property("xmjd6_msime_epoch") .. "." .. token .. "\t" .. code
@@ -271,7 +339,8 @@ local function learn_selection(env, context)
     if #code < 1 or #code > 6 or not string.match(code, "^[a-z]+$") then return end
 
     local segment = context.composition and context.composition:back()
-    if not segment or not segment:has_tag("abc") or segment:has_tag("sentence_mode") then return end
+    if not segment or not segment:has_tag("abc") or segment.start > 0
+        or context:get_property("xmjd6_msime_sentence") ~= "" then return end
     local contexts = recent_context(context)
     if #contexts == 0 then return end
 
@@ -436,17 +505,33 @@ local function enhanced_filter(input, env, context, segment, code)
     end
 end
 
-local function sentence_filter(input, env, context, segment)
-    -- Translation is a lazy, consuming iterator. Inspect just the real first
-    -- candidate; preserve it and all partial rows even on older Lua bindings.
+local function set_sentence_snapshot(context, value)
+    if context:get_property("xmjd6_msime_sentence") ~= value then
+        context:set_property("xmjd6_msime_sentence", value)
+    end
+end
+
+local function sentence_filter(input, env, context, segment, raw, affix)
+    -- Translation is a lazy, consuming iterator. Inspect the real first
+    -- candidate, then either replay it to the ordinary filter or handle a
+    -- verified sentence without touching partial/manual candidates.
     local iter, state, last = input:iter()
     local head = iter(state, last)
-    local ok, target = pcall(sentence_target, context, segment, head, context.input or "", env.sentence_affix)
-    if not ok then target = nil end
-    local snapshot = target and target.snapshot or ""
-    if context:get_property("xmjd6_msime_sentence") ~= snapshot then
-        context:set_property("xmjd6_msime_sentence", snapshot)
+    local ok, sentence = pcall(function() return head:get_genuine():to_sentence() end)
+    if not ok then sentence = nil end
+    if not affix and segment.start == 0 and not sentence and head and head.type ~= "sentence" then
+        set_sentence_snapshot(context, "")
+        return { iter = function()
+            local prev
+            return function()
+                if prev then prev = iter(state, prev) else prev = head end
+                return prev
+            end
+        end }
     end
+    local valid, target = pcall(sentence_target, env, context, segment, head, raw, affix, sentence)
+    if not valid then target = nil end
+    set_sentence_snapshot(context, target and target.snapshot or "")
     if not head then return end
     local start, stop = segment.start, segment._end
     local suggestion
@@ -475,14 +560,18 @@ local function filter(input, env)
     apply_reset(env, context)
 
     local segment = context.composition and context.composition:back()
+    local code = context.input or ""
     if context:get_property("xmjd6_msime_sentence_enabled") == "1" then
-        if segment and segment:has_tag("sentence_mode") then
-            return sentence_filter(input, env, context, segment)
-        elseif context:get_property("xmjd6_msime_sentence") ~= "" then
-            context:set_property("xmjd6_msime_sentence", "")
+        local affix = segment and sentence_affix(env, segment, code)
+        local direct = segment and segment:has_tag("abc")
+            and (env.sentence_stream or #code > 6 or segment.start > 0)
+        if affix or direct then
+            input = sentence_filter(input, env, context, segment, code, affix)
+            if not input then return end
+        else
+            set_sentence_snapshot(context, "")
         end
     end
-    local code = context.input or ""
     local short = #code == 2
     if not segment or not segment:has_tag("abc")
         or #code < 1 or #code > 6
@@ -609,8 +698,9 @@ local function init(env)
 
     local context = env.engine.context
     local config = env.engine.schema and env.engine.schema.config
-    local affix = config and config:get_string("sentence_mode/prefix")
-    env.sentence_affix = affix and affix:match("^[a-z']$") and affix or nil
+    env.sentence_affixes = sentence_schemes(config)
+    env.sentence_stream = config and config:get_bool("translator/enable_sentence")
+    env.sentence_delimiters = config and config:get_string("speller/delimiter") or " '"
     if context and context.property_update_notifier then
         env.property_connection = context.property_update_notifier:connect(function(current, name)
             if (name == "xmjd6_before_cursor" or name == "xmjd6_msime_scores"

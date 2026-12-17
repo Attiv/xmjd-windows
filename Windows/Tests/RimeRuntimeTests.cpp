@@ -199,7 +199,7 @@ void testCorrection(RimeRuntime& runtime, const std::filesystem::path& root, std
     runtime.destroySession(corrected);
 }
 
-void testEnhancedCorrection(RimeRuntime& runtime, const std::filesystem::path& root) {
+void testEnhancedCorrection(RimeRuntime& runtime, const std::filesystem::path& root, bool continuous = false) {
     const auto previous = xmjd::loadCorrectionPreferences(root);
     auto prefs = xmjd::CorrectionPreferences{};
     require(!prefs.enhanced, "enhanced correction must be opt-in");
@@ -230,6 +230,35 @@ void testEnhancedCorrection(RimeRuntime& runtime, const std::filesystem::path& r
     const auto clear = [&] { runtime.cancel(session); (void)runtime.snapshot(session); };
 
     require(xmjd::saveCorrectionPreferences(root, prefs), "could not write isolated default preferences");
+    if (continuous) {
+        // Custom live affix, no prefix, no separator, plus a regular short
+        // code under the same streaming schema. No fixed key grants access.
+        runtime.setCorrectionContext(session, "下雨了，");
+        const auto basic = settle(spell("nymydhef"));
+        require(basic.rawInput == "nymydhef" && basic.commitText.empty() && basic.candidates.size() >= 2 &&
+                basic.candidates[0].text == "你有没有岱山" && basic.candidates[1].text == "你有没有带伞" &&
+                basic.candidates[1].comment == "〔纠错〕", "streaming correction failed: " + describe(basic));
+        clear();
+        prefs.enhanced = true;
+        require(xmjd::saveCorrectionPreferences(root, prefs), "could not enable streaming recommendations");
+        for (const auto* code : {"wlxxhedmxbk", "qwlxxhedmxbk", "wlxx'hedm'xbk"}) {
+            runtime.setCorrectionContext(session, "");
+            const auto result = settle(spell(code));
+            require(result.rawInput == code && result.commitText.empty() && result.candidates.size() >= 2 &&
+                    result.candidates[0].text == "我想喝点想不开" && result.candidates[1].text == "我想喝点星巴克" &&
+                    countBadge(result, "我想喝点星巴克") == 1, "streaming recommendation failed: " + describe(result));
+            require(runtime.selectCandidate(session, 1) && runtime.snapshot(session).commitText == "我想喝点星巴克" &&
+                    runtime.snapshot(session).commitText.empty(), "streaming selection duplicated its prefix");
+            clear();
+        }
+        runtime.setCorrectionContext(session, "我想喝点");
+        const auto ordinary = settle(spell("xbk"));
+        require(countBadge(ordinary, "星巴克") == 1, "streaming broke ordinary short codes: " + describe(ordinary));
+        clear();
+        runtime.destroySession(session);
+        require(xmjd::saveCorrectionPreferences(root, previous), "unable to restore streaming preferences");
+        return;
+    }
     runtime.setCorrectionContext(session, "好热啊，我想喝点");
     auto plain = spell("xbk");
     require(!plain.correctionPending && !plain.candidates.empty() && plain.candidates[0].text == "想不开" &&
@@ -745,6 +774,18 @@ void testRuntime(const std::filesystem::path& hostDirectory, const std::filesyst
     stage = "两码单字：默认关闭、等待期间可上屏、第三键撤回和停顿后提示";
     testSingleCharacterCorrection(runtime, root);
 
+    stage = "无顶功无引导流式连打、非默认引导和普通短码";
+    {
+        std::ofstream custom(root / L"UserData/Rime/xmjd6.custom.yaml", std::ios::binary | std::ios::trunc);
+        custom << "patch:\n  topup/enabled: false\n  translator/enable_sentence: true\n"
+                  "  translator/enable_user_dict: true\n  switches/@14/reset: 0\n"
+                  "  sentence_mode/prefix: q\n  recognizer/patterns/sentence_mode: \"^q[a-z']+\"\n";
+        require(static_cast<bool>(custom), "could not write isolated streaming fixture");
+    }
+    int redeployError = 0;
+    require(runtime.redeploy(redeployError), "could not deploy streaming fixture");
+    testEnhancedCorrection(runtime, root, true);
+
     stage = "切换拼音方案、重新部署并验证真实拼音候选";
     {
         std::ofstream settings(root / L"settings.ini", std::ios::binary | std::ios::trunc);
@@ -752,7 +793,6 @@ void testRuntime(const std::filesystem::path& hostDirectory, const std::filesyst
         std::ofstream custom(root / L"UserData/Rime/default.custom.yaml", std::ios::binary | std::ios::trunc);
         custom << "patch:\n  schema_list:\n    - schema: pinyin_simp\n    - schema: xmjd6\n    - schema: liangfen\n";
     }
-    int redeployError = 0;
     require(runtime.redeploy(redeployError),
             "切换到拼音方案重新部署失败，runtime errorCode=" + std::to_string(redeployError));
     const auto pinyinSession = runtime.createSession();
