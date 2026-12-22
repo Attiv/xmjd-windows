@@ -16,3 +16,10 @@ endif()
 file(ARCHIVE_EXTRACT INPUT "${_ort_archive}" DESTINATION "${XMJD_MSIME_RUNTIME_DIR}"
   PATTERNS "runtimes/win-x64/native/*.dll" LICENSE ThirdPartyNotices.txt)
 set(XMJD_MSIME_RUNTIME "${XMJD_MSIME_RUNTIME_DIR}/runtimes/win-x64/native")
+
+# CMake reuses a cached model only if its digest matches the pinned release.
+set(XMJD_MSIME_MODEL "${XMJD_ROOT}/.deps/cache/msime-rerank-v2-8x448.ort")
+file(DOWNLOAD "https://github.com/metasequoiaime/chinese-ime-lm/releases/download/rerank-v2/rerank-8x448.ort"
+     "${XMJD_MSIME_MODEL}"
+     EXPECTED_HASH SHA256=827d9ecae4fdfb8ac06d15fbcef827705a55f72ea5e39c96f805f2f1350ee58f
+     TLS_VERIFY ON TIMEOUT 180)

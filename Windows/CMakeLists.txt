@@ -404,10 +404,6 @@ if(XMJD_ARCH STREQUAL "x64")
   endif()
   include(cmake/PrepareMsime.cmake)
   set(XMJD_MSIME_ASSETS "${XMJD_ROOT}/Resources/MSIME")
-  file(SHA256 "${XMJD_MSIME_ASSETS}/model.ort" _msime_model_hash)
-  if(NOT _msime_model_hash STREQUAL "e036febfb8f7bdf941f1637be127ff539ea95b937a4c2a27f4c6ab897138fc6c")
-    message(FATAL_ERROR "MSIME model hash differs from the Mac model")
-  endif()
   add_library(xmjd_msime STATIC Native/Host/Correction/ContextualCorrection.cpp
     Native/Host/Correction/msime_scorer.cpp)
   target_link_libraries(xmjd_msime PUBLIC xmjd_windows_common)
@@ -424,6 +420,8 @@ if(XMJD_ARCH STREQUAL "x64")
   add_custom_command(TARGET XMJDHost POST_BUILD
     COMMAND "${CMAKE_COMMAND}" -E copy_directory
             "${XMJD_MSIME_ASSETS}" "$<TARGET_FILE_DIR:XMJDHost>/Resources/MSIME"
+    COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${XMJD_MSIME_MODEL}" "$<TARGET_FILE_DIR:XMJDHost>/Resources/MSIME/model.ort"
     COMMAND "${CMAKE_COMMAND}" -E copy_directory
             "${XMJD_MSIME_RUNTIME}" "$<TARGET_FILE_DIR:XMJDHost>/Resources/MSIME"
     COMMAND "${CMAKE_COMMAND}" -E copy_if_different
@@ -464,6 +462,7 @@ if(XMJD_ARCH STREQUAL "x64")
     "${XMJD_RIME_ROOT}/version-info.txt" "${XMJD_ROOT}/VERSION" DESTINATION .)
   install(DIRECTORY "${XMJD_RIME_RESOURCES}" DESTINATION Resources)
   install(DIRECTORY "${XMJD_MSIME_ASSETS}/" "${XMJD_MSIME_RUNTIME}/" DESTINATION Resources/MSIME)
+  install(FILES "${XMJD_MSIME_MODEL}" DESTINATION Resources/MSIME RENAME model.ort)
   install(FILES "${XMJD_MSIME_RUNTIME_DIR}/LICENSE" DESTINATION Resources/MSIME RENAME ONNXRuntime-LICENSE)
   install(FILES "${XMJD_MSIME_RUNTIME_DIR}/ThirdPartyNotices.txt" DESTINATION Resources/MSIME RENAME ONNXRuntime-ThirdPartyNotices.txt)
   install(DIRECTORY "${XMJD_RIME_ROOT}/licenses" "${XMJD_RIME_ROOT}/share" DESTINATION .)

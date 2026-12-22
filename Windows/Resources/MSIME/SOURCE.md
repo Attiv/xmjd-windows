@@ -1,7 +1,9 @@
 # Local contextual correction assets
 
-The ONNX-format model and original metadata are byte-identical to
-the Mac contextual-correction integration in Attiv/xmjd_ios at f7c5d6c501.
+The ORT model (lm_step.ort, packaged as model.ort) and model.json come from
+[MSIME 25M rerank-v2](https://huggingface.co/msime/pinyin-ime-keystroke-reranker-25M/tree/9ce963999bd40ebede9f73f7e39a200e8d50f25e).
+CMake downloads the identical rerank-8x448.ort release asset at build time,
+verifies its pinned SHA-256 and bundles it for offline use.
 The Apache-2.0 license and corpus attributions accompany these files. The
 vocab.tsv file lists the decimal Unicode scalar and original token index
 for each one-scalar entry of the original vocab.json. Special tokens retain

@@ -14,10 +14,10 @@
 
 namespace xmjd::msime {
 namespace {
-constexpr int64_t kLayers = 6;
-constexpr int64_t kHeads = 4;
-constexpr int64_t kHeadDim = 64;
-constexpr int64_t kWidth = 256;
+constexpr int64_t kLayers = 8;
+constexpr int64_t kHeads = 8;
+constexpr int64_t kHeadDim = 56;
+constexpr int64_t kWidth = 448;
 constexpr int32_t kVocabulary = 12288;
 constexpr int32_t kBos = 2;
 constexpr size_t kMaxContext = 65;
